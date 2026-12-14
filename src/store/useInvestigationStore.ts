@@ -130,6 +130,24 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   aiOrganizeDefaultMode: "balanced",
   aiOrganizeAllowArchiveByDefault: true,
 
+  wikipediaLanguages: ["en"],
+  defaultSearchTab: "wikipedia",
+  searchEnabledProviders: {
+    wikipedia: true,
+    arxiv: true,
+    web: true,
+  },
+  searchMaxResults: 8,
+  searchDebounceMs: 280,
+  sentenceSearchSources: {
+    wikipedia: true,
+    hackerNews: true,
+    reddit: true,
+  },
+  sentenceMaxResults: 24,
+  searchAutoLinkToSelected: true,
+  searchKeepOpenAfterAdd: false,
+
   hotkeys: { ...DEFAULT_HOTKEYS },
 };
 
@@ -1632,8 +1650,8 @@ export const useInvestigationStore = create<InvestigationStore>()(
               tab !== undefined
                 ? tab
                 : omnibarOpen
-                ? get().omnibarTab
-                : "wikipedia",
+                ? get().appSettings.defaultSearchTab || "wikipedia"
+                : get().appSettings.defaultSearchTab || "wikipedia",
             omnibarAppendSourceId:
               appendTargetSourceId !== undefined
                 ? appendTargetSourceId
@@ -5856,6 +5874,19 @@ export const useInvestigationStore = create<InvestigationStore>()(
         const mergedSettings: AppSettings = {
           ...DEFAULT_APP_SETTINGS,
           ...(persisted?.appSettings || {}),
+          wikipediaLanguages:
+            Array.isArray(persisted?.appSettings?.wikipediaLanguages) &&
+            persisted.appSettings.wikipediaLanguages.length > 0
+              ? persisted.appSettings.wikipediaLanguages
+              : [...DEFAULT_APP_SETTINGS.wikipediaLanguages],
+          searchEnabledProviders: {
+            ...DEFAULT_APP_SETTINGS.searchEnabledProviders,
+            ...(persisted?.appSettings?.searchEnabledProviders || {}),
+          },
+          sentenceSearchSources: {
+            ...DEFAULT_APP_SETTINGS.sentenceSearchSources,
+            ...(persisted?.appSettings?.sentenceSearchSources || {}),
+          },
           hotkeys: {
             ...DEFAULT_HOTKEYS,
             ...(persisted?.appSettings?.hotkeys || {}),

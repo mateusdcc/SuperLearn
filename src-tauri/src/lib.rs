@@ -24,13 +24,28 @@ async fn run_cli_prompt(request: CliPromptRequest) -> CliPromptResponse {
 async fn search_web_sources(
     query: String,
     source_filter: String,
+    wikipedia_languages: Option<Vec<String>>,
+    max_results: Option<usize>,
+    enabled_providers: Option<research::EnabledWebProviders>,
 ) -> Result<Vec<SearchResultItem>, String> {
-    research::search_web_sources(query, source_filter).await
+    research::search_web_sources(
+        query,
+        source_filter,
+        wikipedia_languages,
+        max_results,
+        enabled_providers,
+    )
+    .await
 }
 
 #[tauri::command]
-async fn search_sentences_in_context(query: String) -> Result<Vec<SentenceMatchItem>, String> {
-    research::search_sentences_in_context(query).await
+async fn search_sentences_in_context(
+    query: String,
+    wikipedia_languages: Option<Vec<String>>,
+    max_results: Option<usize>,
+    sources: Option<research::SentenceSourceConfig>,
+) -> Result<Vec<SentenceMatchItem>, String> {
+    research::search_sentences_in_context(query, wikipedia_languages, max_results, sources).await
 }
 
 #[tauri::command]

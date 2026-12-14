@@ -11,10 +11,12 @@ import {
   MessageSquareQuote,
   Plus,
   Search,
+  Settings,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useInvestigationStore } from "@/store/useInvestigationStore";
 import {
+  extractWikiLangFromUrl,
   fetchUrlArticle,
   searchSentencesInContext,
   searchWebSources,
@@ -101,11 +103,51 @@ function ResearchOmnibarBody({
     (s) => s.appendSentencesToStackedWebNote
   );
   const selectedCanvasIds = useInvestigationStore((s) => s.selectedCanvasIds);
+  const appSettings = useInvestigationStore((s) => s.appSettings);
+  const setSettingsOpen = useInvestigationStore((s) => s.setSettingsOpen);
+
+  const wikiLanguages =
+    appSettings.wikipediaLanguages && appSettings.wikipediaLanguages.length > 0
+      ? appSettings.wikipediaLanguages
+      : ["en"];
+  const enabledProviders = appSettings.searchEnabledProviders || {
+    wikipedia: true,
+    arxiv: true,
+    web: true,
+  };
+  const sentenceSources = appSettings.sentenceSearchSources || {
+    wikipedia: true,
+    hackerNews: true,
+    reddit: true,
+  };
+  const visibleTabs = useMemo(() => {
+    const tabs = FILTER_TABS.filter((t) => {
+      if (t.id === "wikipedia") return enabledProviders.wikipedia !== false;
+      if (t.id === "arxiv") return enabledProviders.arxiv !== false;
+      if (t.id === "web") return enabledProviders.web !== false;
+      if (t.id === "sentences") {
+        return (
+          sentenceSources.wikipedia !== false ||
+          sentenceSources.hackerNews !== false ||
+          sentenceSources.reddit !== false
+        );
+      }
+      if (t.id === "all") {
+        return (
+          enabledProviders.wikipedia !== false ||
+          enabledProviders.arxiv !== false ||
+          enabledProviders.web !== false
+        );
+      }
+      return true;
+    });
+    return tabs.length > 0 ? tabs : FILTER_TABS;
+  }, [enabledProviders, sentenceSources]);
 
   const [input, setInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [filter, setFilter] = useState<OmnibarSearchTab>(
-    initialTab || "wikipedia"
+    initialTab || appSettings.defaultSearchTab || "wikipedia"
   );
   const [activeIdx, setActiveIdx] = useState(0);
   const [selectedSentenceIds, setSelectedSentenceIds] = useState<string[]>([]);
@@ -128,7 +170,11 @@ function ResearchOmnibarBody({
 
   useEffect(() => {
     if (open) {
-      setFilter(initialTab || "wikipedia");
+      const preferred = initialTab || appSettings.defaultSearchTab || "wikipedia";
+      const valid = visibleTabs.some((t) => t.id === preferred)
+        ? preferred
+        : visibleTabs[0].id;
+      setFilter(valid);
       if (seedQuery) {
         setInput(seedQuery);
         setDebouncedQuery(seedQuery);
@@ -137,7 +183,7 @@ function ResearchOmnibarBody({
       setSelectedSentenceIds([]);
       setTimeout(() => inputRef.current?.focus(), 30);
     }
-  }, [open, seedQuery, initialTab]);
+  }, [open, seedQuery, initialTab, appSettings.defaultSearchTab, visibleTabs]);
 
   useEffect(() => {
     const trimmed = input.trim();
@@ -149,29 +195,52 @@ function ResearchOmnibarBody({
       setDebouncedQuery(trimmed);
       setActiveIdx(0);
       setSelectedSentenceIds([]);
-    }, 280);
+    }, appSettings.searchDebounceMs || 280);
     return () => clearTimeout(t);
-  }, [input]);
+  }, [input, appSettings.searchDebounceMs]);
 
   const isDirectUrl =
     input.trim().startsWith("http://") || input.trim().startsWith("https://");
   const isSentenceMode = filter === "sentences";
 
+  const wikiLangKey = wikiLanguages.join(",");
+  const providersKey = `${enabledProviders.wikipedia}-${enabledProviders.arxiv}-${enabledProviders.web}`;
+  const sentenceSourcesKey = `${sentenceSources.wikipedia}-${sentenceSources.hackerNews}-${sentenceSources.reddit}`;
+
   const searchQuery = useQuery({
-    queryKey: ["omnibar-search", debouncedQuery, filter],
+    queryKey: [
+      "omnibar-search",
+      debouncedQuery,
+      filter,
+      wikiLangKey,
+      appSettings.searchMaxResults,
+      providersKey,
+    ],
     queryFn: () =>
-      searchWebSources(
-        debouncedQuery,
-        filter === "sentences" ? "all" : filter
-      ),
+      searchWebSources(debouncedQuery, filter === "sentences" ? "all" : filter, {
+        wikipediaLanguages: wikiLanguages,
+        maxResults: appSettings.searchMaxResults,
+        enabledProviders,
+      }),
     enabled:
       open && !isSentenceMode && !isDirectUrl && debouncedQuery.length >= 2,
     staleTime: 1000 * 60 * 5,
   });
 
   const sentenceQuery = useQuery({
-    queryKey: ["omnibar-sentences", debouncedQuery],
-    queryFn: () => searchSentencesInContext(debouncedQuery),
+    queryKey: [
+      "omnibar-sentences",
+      debouncedQuery,
+      wikiLangKey,
+      appSettings.sentenceMaxResults,
+      sentenceSourcesKey,
+    ],
+    queryFn: () =>
+      searchSentencesInContext(debouncedQuery, {
+        wikipediaLanguages: wikiLanguages,
+        maxResults: appSettings.sentenceMaxResults,
+        sources: sentenceSources,
+      }),
     enabled:
       open && isSentenceMode && !isDirectUrl && debouncedQuery.length >= 2,
     staleTime: 1000 * 60 * 5,
@@ -185,6 +254,7 @@ function ResearchOmnibarBody({
     onSuccess: ({ article, keepOpen }) => {
       const targetPos = spawnPos || getDefaultSpawnPos?.();
       const parentId =
+        appSettings.searchAutoLinkToSelected !== false &&
         !spawnPos &&
         selectedCanvasIds.length === 1 &&
         session.sources.some((s) => s.id === selectedCanvasIds[0])
@@ -197,7 +267,7 @@ function ResearchOmnibarBody({
       );
       toast.success(`Appended "${created.title}" to canvas`);
       onCardSpawned?.(created.id);
-      if (!keepOpen) {
+      if (!(keepOpen || appSettings.searchKeepOpenAfterAdd)) {
         setOpen(false);
         setInput("");
       }
@@ -243,6 +313,7 @@ function ResearchOmnibarBody({
 
     const targetPos = spawnPos || getDefaultSpawnPos?.();
     const parentId =
+      appSettings.searchAutoLinkToSelected !== false &&
       !spawnPos &&
       selectedCanvasIds.length === 1 &&
       session.sources.some((s) => s.id === selectedCanvasIds[0])
@@ -283,7 +354,7 @@ function ResearchOmnibarBody({
       }
     } else if (e.key === "Tab") {
       e.preventDefault();
-      const order = FILTER_TABS.map((t) => t.id);
+      const order = visibleTabs.map((t) => t.id);
       const next = order[(order.indexOf(filter) + 1) % order.length];
       setFilter(next);
       setActiveIdx(0);
@@ -364,9 +435,9 @@ function ResearchOmnibarBody({
         </div>
 
         {/* Source filter strip */}
-        <div className="flex items-center justify-between border-b border-zinc-100 bg-zinc-50/70 px-3.5 py-1.5">
-          <div className="flex items-center gap-1">
-            {FILTER_TABS.map((tab) => (
+        <div className="flex items-center justify-between gap-2 border-b border-zinc-100 bg-zinc-50/70 px-3.5 py-1.5">
+          <div className="flex flex-wrap items-center gap-1">
+            {visibleTabs.map((tab) => (
               <button
                 key={tab.id}
                 type="button"
@@ -385,11 +456,34 @@ function ResearchOmnibarBody({
               </button>
             ))}
           </div>
-          <span className="font-mono text-[10px] text-zinc-400">
-            {isSentenceMode
-              ? "click select · ↵ stack · tab switch"
-              : "tab switch · ↵ append · ⇧↵ keep open"}
-          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {(filter === "wikipedia" || filter === "all" || filter === "sentences") && (
+              <button
+                type="button"
+                title="Configure Wikipedia languages & search settings"
+                onClick={() => {
+                  setOpen(false);
+                  setSettingsOpen(true);
+                  window.dispatchEvent(
+                    new CustomEvent("superlearn:settings-section", {
+                      detail: "search",
+                    })
+                  );
+                }}
+                className="inline-flex items-center gap-1 rounded border border-zinc-200 bg-white px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase text-zinc-600 transition-colors hover:border-zinc-400 hover:text-zinc-950"
+              >
+                <Globe className="h-2.5 w-2.5 text-zinc-400" />
+                {wikiLanguages.slice(0, 3).join("·")}
+                {wikiLanguages.length > 3 ? `+${wikiLanguages.length - 3}` : ""}
+                <Settings className="h-2.5 w-2.5 text-zinc-400" />
+              </button>
+            )}
+            <span className="hidden font-mono text-[10px] text-zinc-400 sm:inline">
+              {isSentenceMode
+                ? "click select · ↵ stack"
+                : "↵ append · ⇧↵ keep open"}
+            </span>
+          </div>
         </div>
 
         {/* Append-to-existing-stack context banner */}
@@ -641,6 +735,11 @@ function ResearchOmnibarBody({
                         <span className="rounded bg-zinc-200/70 px-1.5 py-0.5 font-mono text-[9px] uppercase text-zinc-600">
                           {item.source_kind}
                         </span>
+                        {item.source_kind === "wikipedia" && (
+                          <span className="rounded bg-sky-100/80 px-1 py-0.5 font-mono text-[9px] font-semibold uppercase text-sky-800">
+                            {extractWikiLangFromUrl(item.url)}
+                          </span>
+                        )}
                         <span className="truncate text-xs font-semibold text-zinc-900">
                           {item.title}
                         </span>

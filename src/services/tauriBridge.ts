@@ -152,46 +152,115 @@ export async function runCliPrompt(
   return tauriInvoke<CliPromptResponse>("run_cli_prompt", { request });
 }
 
+export interface WebSearchOptions {
+  wikipediaLanguages?: string[];
+  maxResults?: number;
+  enabledProviders?: {
+    wikipedia?: boolean;
+    arxiv?: boolean;
+    web?: boolean;
+  };
+}
+
+export interface SentenceSearchOptions {
+  wikipediaLanguages?: string[];
+  maxResults?: number;
+  sources?: {
+    wikipedia?: boolean;
+    hackerNews?: boolean;
+    reddit?: boolean;
+  };
+}
+
+function normalizeWikiLangs(langs?: string[]): string[] {
+  const clean = (langs || [])
+    .map((l) => l.trim().toLowerCase().replace(/[^a-z-]/g, "").slice(0, 12))
+    .filter((l) => l.length >= 2);
+  const unique = Array.from(new Set(clean));
+  return unique.length > 0 ? unique : ["en"];
+}
+
+export function extractWikiLangFromUrl(url: string): string {
+  const m = url.match(/^https?:\/\/([a-z-]{2,12})\.wikipedia\.org\//i);
+  return m ? m[1].toLowerCase() : "en";
+}
+
 export async function searchWebSources(
   query: string,
-  sourceFilter: "all" | "wikipedia" | "arxiv" | "web" = "all"
+  sourceFilter: "all" | "wikipedia" | "arxiv" | "web" = "all",
+  options?: WebSearchOptions
 ): Promise<SearchResultItem[]> {
+  const langs = normalizeWikiLangs(options?.wikipediaLanguages);
+  const maxResults = Math.max(4, Math.min(24, options?.maxResults ?? 8));
+  const enabledProviders = options?.enabledProviders;
+
   if (isTauriRuntime()) {
     return tauriInvoke<SearchResultItem[]>("search_web_sources", {
       query,
       sourceFilter,
+      wikipediaLanguages: langs,
+      maxResults,
+      enabledProviders,
     });
   }
 
-  // Browser fallback using CORS-enabled Wikipedia API
-  const encoded = encodeURIComponent(query.trim());
-  if (!encoded) return [];
-  try {
-    const resp = await fetch(
-      `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encoded}&format=json&origin=*&srlimit=8`
-    );
-    const data = await resp.json();
-    const list = (data?.query?.search || []) as Array<{
-      pageid: number;
-      title: string;
-      snippet: string;
-      timestamp?: string;
-    }>;
-    return list.map((item) => ({
-      id: `wiki-${item.pageid}`,
-      title: item.title,
-      url: `https://en.wikipedia.org/wiki/${encodeURIComponent(
-        item.title.replace(/ /g, "_")
-      )}`,
-      snippet: item.snippet.replace(/<[^>]+>/g, ""),
-      source_kind: "wikipedia",
-      domain: "en.wikipedia.org",
-      authors: null,
-      published: item.timestamp ? item.timestamp.slice(0, 10) : null,
-    }));
-  } catch {
+  // Browser fallback using CORS-enabled Wikipedia API across ALL configured languages!
+  if (
+    sourceFilter === "wikipedia" &&
+    enabledProviders?.wikipedia === false
+  ) {
     return [];
   }
+  const encoded = encodeURIComponent(query.trim());
+  if (!encoded) return [];
+
+  const perLang =
+    langs.length <= 1
+      ? maxResults
+      : Math.max(3, Math.ceil(maxResults / langs.length));
+
+  const buckets = await Promise.all(
+    langs.map(async (lang): Promise<SearchResultItem[]> => {
+      try {
+        const resp = await fetch(
+          `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encoded}&format=json&origin=*&srlimit=${perLang}`
+        );
+        const data = await resp.json();
+        const list = (data?.query?.search || []) as Array<{
+          pageid: number;
+          title: string;
+          snippet: string;
+          timestamp?: string;
+        }>;
+        return list.map((item) => ({
+          id: `wiki-${lang}-${item.pageid}`,
+          title: item.title,
+          url: `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(
+            item.title.replace(/ /g, "_")
+          )}`,
+          snippet: item.snippet.replace(/<[^>]+>/g, ""),
+          source_kind: "wikipedia",
+          domain: `${lang}.wikipedia.org`,
+          authors: null,
+          published: item.timestamp ? item.timestamp.slice(0, 10) : null,
+        }));
+      } catch {
+        return [];
+      }
+    })
+  );
+
+  // Interleave results across selected languages in priority order
+  const merged: SearchResultItem[] = [];
+  const maxLen = Math.max(0, ...buckets.map((b) => b.length));
+  for (let i = 0; i < maxLen && merged.length < maxResults; i++) {
+    for (const bucket of buckets) {
+      if (bucket[i] && merged.length < maxResults) {
+        merged.push(bucket[i]);
+      }
+    }
+  }
+  return merged;
 }
 
 function decodeHtmlPlainText(raw: string): string {
@@ -279,22 +348,33 @@ export function extractMatchingSentencesBrowser(
 }
 
 export async function searchSentencesInContext(
-  query: string
+  query: string,
+  options?: SentenceSearchOptions
 ): Promise<SentenceMatchItem[]> {
   const trimmed = query.trim();
   if (trimmed.length < 2) return [];
 
+  const langs = normalizeWikiLangs(options?.wikipediaLanguages);
+  const maxResults = Math.max(6, Math.min(50, options?.maxResults ?? 24));
+  const sources = options?.sources;
+  const allowHn = sources?.hackerNews !== false;
+  const allowWiki = sources?.wikipedia !== false;
+
   if (isTauriRuntime()) {
     return tauriInvoke<SentenceMatchItem[]>("search_sentences_in_context", {
       query: trimmed,
+      wikipediaLanguages: langs,
+      maxResults,
+      sources,
     });
   }
 
   // Browser preview fallback: concurrently query CORS-enabled HN Algolia (real human comments)
-  // and Wikipedia extracts (encyclopedic/clinical usage sentences).
+  // and multi-language Wikipedia extracts (encyclopedic/clinical usage sentences).
   const quoted = encodeURIComponent(`"${trimmed}"`);
 
   const fetchHn = async (): Promise<SentenceMatchItem[]> => {
+    if (!allowHn) return [];
     try {
       const resp = await fetch(
         `https://hn.algolia.com/api/v1/search?query=${quoted}&tags=comment&hitsPerPage=24`
@@ -337,41 +417,54 @@ export async function searchSentencesInContext(
   };
 
   const fetchWiki = async (): Promise<SentenceMatchItem[]> => {
-    try {
-      const resp = await fetch(
-        `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${quoted}&gsrlimit=6&prop=extracts&exintro=1&explaintext=1&format=json&origin=*`
-      );
-      if (!resp.ok) return [];
-      const data = await resp.json();
-      const pages = (data?.query?.pages || {}) as Record<
-        string,
-        { pageid?: number; title?: string; extract?: string }
-      >;
-      const items: SentenceMatchItem[] = [];
-      for (const [pageId, page] of Object.entries(pages)) {
-        if (!page.title || !page.extract) continue;
-        const sents = extractMatchingSentencesBrowser(page.extract, trimmed, 2);
-        const pageUrl = `https://en.wikipedia.org/wiki/${encodeURIComponent(
-          page.title.replace(/ /g, "_")
-        )}`;
-        sents.forEach((sentence, idx) => {
-          items.push({
-            id: `wikisent-${pageId}-${idx}`,
-            query: trimmed,
-            sentence,
-            source_title: page.title!,
-            author: null,
-            source_kind: "wikipedia",
-            domain: "en.wikipedia.org",
-            url: pageUrl,
-            published: null,
-          });
-        });
+    if (!allowWiki) return [];
+    const buckets = await Promise.all(
+      langs.map(async (lang): Promise<SentenceMatchItem[]> => {
+        try {
+          const resp = await fetch(
+            `https://${lang}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${quoted}&gsrlimit=6&prop=extracts&exintro=1&explaintext=1&format=json&origin=*`
+          );
+          if (!resp.ok) return [];
+          const data = await resp.json();
+          const pages = (data?.query?.pages || {}) as Record<
+            string,
+            { pageid?: number; title?: string; extract?: string }
+          >;
+          const items: SentenceMatchItem[] = [];
+          for (const [pageId, page] of Object.entries(pages)) {
+            if (!page.title || !page.extract) continue;
+            const sents = extractMatchingSentencesBrowser(page.extract, trimmed, 2);
+            const pageUrl = `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(
+              page.title.replace(/ /g, "_")
+            )}`;
+            sents.forEach((sentence, idx) => {
+              items.push({
+                id: `wikisent-${lang}-${pageId}-${idx}`,
+                query: trimmed,
+                sentence,
+                source_title: page.title!,
+                author: null,
+                source_kind: "wikipedia",
+                domain: `${lang}.wikipedia.org`,
+                url: pageUrl,
+                published: null,
+              });
+            });
+          }
+          return items;
+        } catch {
+          return [];
+        }
+      })
+    );
+    const out: SentenceMatchItem[] = [];
+    const maxLen = Math.max(0, ...buckets.map((b) => b.length));
+    for (let i = 0; i < maxLen; i++) {
+      for (const b of buckets) {
+        if (b[i]) out.push(b[i]);
       }
-      return items;
-    } catch {
-      return [];
     }
+    return out;
   };
 
   const [hnItems, wikiItems] = await Promise.all([fetchHn(), fetchWiki()]);
@@ -386,19 +479,23 @@ export async function searchSentencesInContext(
     }
   };
 
+  const hnCap = allowWiki ? Math.max(4, Math.floor((maxResults * 3) / 4)) : maxResults;
   for (const item of hnItems) {
-    if (merged.length >= 18) break;
+    if (merged.length >= hnCap) break;
     pushUnique(item);
   }
   for (const item of wikiItems) {
-    if (merged.length >= 24) break;
+    if (merged.length >= maxResults) break;
     pushUnique(item);
   }
 
   return merged;
 }
 
-function parseWikiHtmlInBrowser(html: string): {
+function parseWikiHtmlInBrowser(
+  html: string,
+  lang = "en"
+): {
   markdown: string;
   excerpt: string;
   outboundLinks: ArticleLink[];
@@ -430,7 +527,7 @@ function parseWikiHtmlInBrowser(html: string): {
         href.startsWith("/wiki/") &&
         !href.includes(":")
       ) {
-        const fullUrl = `https://en.wikipedia.org${href}`;
+        const fullUrl = `https://${lang}.wikipedia.org${href}`;
         if (
           outboundLinks.length < 30 &&
           txt.length >= 3 &&
@@ -485,24 +582,25 @@ export async function fetchUrlArticle(url: string): Promise<ClippedArticle> {
     return tauriInvoke<ClippedArticle>("fetch_url_article", { url });
   }
 
-  // Browser preview fallback for Wikipedia URLs preserving live clickable wiki links!
+  // Browser preview fallback for Wikipedia URLs preserving live clickable wiki links in the article's exact language!
   if (url.includes("wikipedia.org/wiki/")) {
+    const lang = extractWikiLangFromUrl(url);
     const slug = decodeURIComponent(
       url.split("/wiki/")[1]?.split("#")[0]?.split("?")[0] || ""
     );
     const resp = await fetch(
-      `https://en.wikipedia.org/w/api.php?action=parse&page=${encodeURIComponent(
+      `https://${lang}.wikipedia.org/w/api.php?action=parse&page=${encodeURIComponent(
         slug
       )}&prop=text&redirects=1&format=json&formatversion=2&origin=*`
     );
     const json = await resp.json();
     const title = json?.parse?.title || slug.replace(/_/g, " ");
     const html = json?.parse?.text || "";
-    const parsed = parseWikiHtmlInBrowser(html);
+    const parsed = parseWikiHtmlInBrowser(html, lang);
     return {
       title,
       url,
-      domain: "en.wikipedia.org",
+      domain: `${lang}.wikipedia.org`,
       source_kind: "wikipedia",
       excerpt: parsed.excerpt,
       markdown: parsed.markdown || `Could not parse ${title}.`,

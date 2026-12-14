@@ -64,6 +64,25 @@ export interface AppSettings {
   aiOrganizeDefaultMode: AiOrganizeMode;
   aiOrganizeAllowArchiveByDefault: boolean;
 
+  // Search & Wikipedia configuration
+  wikipediaLanguages: string[]; // e.g. ["en", "pt", "es"]
+  defaultSearchTab: OmnibarSearchTab;
+  searchEnabledProviders: {
+    wikipedia: boolean;
+    arxiv: boolean;
+    web: boolean;
+  };
+  searchMaxResults: number; // 4 - 20
+  searchDebounceMs: number; // 100 - 700
+  sentenceSearchSources: {
+    wikipedia: boolean;
+    hackerNews: boolean;
+    reddit: boolean;
+  };
+  sentenceMaxResults: number; // 6 - 40
+  searchAutoLinkToSelected: boolean;
+  searchKeepOpenAfterAdd: boolean;
+
   // Customizable single-key canvas hotkeys
   hotkeys: Record<HotkeyActionId, string>;
 }

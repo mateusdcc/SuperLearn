@@ -238,11 +238,79 @@ fn render_inline_markdown(
     buf.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-async fn search_wikipedia(client: &Client, query: &str) -> Vec<SearchResultItem> {
-    let encoded = urlencoding::encode(query);
+fn sanitize_wiki_lang(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || *c == '-')
+        .take(12)
+        .collect();
+    if clean.len() >= 2 {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+fn normalize_wiki_langs(raw: Option<Vec<String>>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(list) = raw {
+        for item in list {
+            if let Some(clean) = sanitize_wiki_lang(&item) {
+                if !out.contains(&clean) {
+                    out.push(clean);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push("en".to_string());
+    }
+    out
+}
+
+fn extract_wiki_lang_from_url(url: &str) -> String {
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            if let Some(prefix) = host.strip_suffix(".wikipedia.org") {
+                if let Some(clean) = sanitize_wiki_lang(prefix) {
+                    return clean;
+                }
+            }
+        }
+    }
+    "en".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnabledWebProviders {
+    pub wikipedia: Option<bool>,
+    pub arxiv: Option<bool>,
+    pub web: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentenceSourceConfig {
+    pub wikipedia: Option<bool>,
+    pub hacker_news: Option<bool>,
+    pub reddit: Option<bool>,
+}
+
+async fn search_wikipedia_lang(
+    client: Client,
+    query: String,
+    lang: String,
+    limit: usize,
+) -> Vec<SearchResultItem> {
+    let encoded = urlencoding::encode(&query);
     let url = format!(
-        "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&format=json&srlimit=7&utf8=1",
-        encoded
+        "https://{}.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&format=json&srlimit={}&utf8=1",
+        lang,
+        encoded,
+        limit.clamp(2, 20)
     );
 
     let resp = match client.get(&url).send().await {
@@ -259,6 +327,7 @@ async fn search_wikipedia(client: &Client, query: &str) -> Vec<SearchResultItem>
         return Vec::new();
     };
 
+    let domain = format!("{}.wikipedia.org", lang);
     items
         .iter()
         .filter_map(|item| {
@@ -267,19 +336,21 @@ async fn search_wikipedia(client: &Client, query: &str) -> Vec<SearchResultItem>
             let snippet = strip_html_tags(snippet_html);
             let slug = title.replace(' ', "_");
             let page_url = format!(
-                "https://en.wikipedia.org/wiki/{}",
+                "https://{}.wikipedia.org/wiki/{}",
+                lang,
                 urlencoding::encode(&slug)
             );
             Some(SearchResultItem {
                 id: format!(
-                    "wiki-{}",
+                    "wiki-{}-{}",
+                    lang,
                     item.get("pageid").and_then(|v| v.as_i64()).unwrap_or(0)
                 ),
                 title,
                 url: page_url,
                 snippet,
                 source_kind: "wikipedia".to_string(),
-                domain: "en.wikipedia.org".to_string(),
+                domain: domain.clone(),
                 authors: None,
                 published: item
                     .get("timestamp")
@@ -288,6 +359,47 @@ async fn search_wikipedia(client: &Client, query: &str) -> Vec<SearchResultItem>
             })
         })
         .collect()
+}
+
+async fn search_wikipedia(
+    client: &Client,
+    query: &str,
+    langs: &[String],
+    max_results: usize,
+) -> Vec<SearchResultItem> {
+    let per_lang = if langs.len() <= 1 {
+        max_results
+    } else {
+        ((max_results + langs.len() - 1) / langs.len()).max(3)
+    };
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, lang) in langs.iter().enumerate() {
+        let c = client.clone();
+        let q = query.to_string();
+        let l = lang.clone();
+        set.spawn(async move { (idx, search_wikipedia_lang(c, q, l, per_lang).await) });
+    }
+    let mut buckets: Vec<Vec<SearchResultItem>> = vec![Vec::new(); langs.len()];
+    while let Some(res) = set.join_next().await {
+        if let Ok((idx, list)) = res {
+            if idx < buckets.len() {
+                buckets[idx] = list;
+            }
+        }
+    }
+    let mut merged = Vec::new();
+    let max_bucket = buckets.iter().map(|b| b.len()).max().unwrap_or(0);
+    for i in 0..max_bucket {
+        for b in &buckets {
+            if let Some(item) = b.get(i) {
+                merged.push(item.clone());
+                if merged.len() >= max_results {
+                    return merged;
+                }
+            }
+        }
+    }
+    merged
 }
 
 fn extract_xml_tag(block: &str, tag: &str) -> Option<String> {
@@ -333,11 +445,12 @@ fn extract_all_xml_tags(block: &str, tag: &str) -> Vec<String> {
     results
 }
 
-async fn search_arxiv(client: &Client, query: &str) -> Vec<SearchResultItem> {
+async fn search_arxiv(client: &Client, query: &str, max_results: usize) -> Vec<SearchResultItem> {
     let encoded = urlencoding::encode(query);
     let url = format!(
-        "https://export.arxiv.org/api/query?search_query=all:{}&start=0&max_results=6&sortBy=relevance",
-        encoded
+        "https://export.arxiv.org/api/query?search_query=all:{}&start=0&max_results={}&sortBy=relevance",
+        encoded,
+        max_results.clamp(2, 20)
     );
 
     let resp = match client.get(&url).send().await {
@@ -398,7 +511,7 @@ fn decode_ddg_href(raw_href: &str) -> String {
     }
 }
 
-async fn search_duckduckgo(client: &Client, query: &str) -> Vec<SearchResultItem> {
+async fn search_duckduckgo(client: &Client, query: &str, max_results: usize) -> Vec<SearchResultItem> {
     let encoded = urlencoding::encode(query);
     let url = format!("https://html.duckduckgo.com/html/?q={}", encoded);
 
@@ -429,7 +542,7 @@ async fn search_duckduckgo(client: &Client, query: &str) -> Vec<SearchResultItem
     };
 
     let mut items = Vec::new();
-    for (idx, el) in doc.select(&result_sel).take(7).enumerate() {
+    for (idx, el) in doc.select(&result_sel).take(max_results.clamp(2, 20)).enumerate() {
         let Some(link) = el.select(&link_sel).next() else {
             continue;
         };
@@ -476,23 +589,76 @@ async fn search_duckduckgo(client: &Client, query: &str) -> Vec<SearchResultItem
 pub async fn search_web_sources(
     query: String,
     source_filter: String,
+    wikipedia_languages: Option<Vec<String>>,
+    max_results: Option<usize>,
+    enabled_providers: Option<EnabledWebProviders>,
 ) -> Result<Vec<SearchResultItem>, String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
 
+    let langs = normalize_wiki_langs(wikipedia_languages);
+    let limit = max_results.unwrap_or(8).clamp(4, 24);
+    let allow_wiki = enabled_providers
+        .as_ref()
+        .and_then(|p| p.wikipedia)
+        .unwrap_or(true);
+    let allow_arxiv = enabled_providers
+        .as_ref()
+        .and_then(|p| p.arxiv)
+        .unwrap_or(true);
+    let allow_web = enabled_providers
+        .as_ref()
+        .and_then(|p| p.web)
+        .unwrap_or(true);
+
     let client = http_client()?;
     let results = match source_filter.as_str() {
-        "wikipedia" => search_wikipedia(&client, trimmed).await,
-        "arxiv" => search_arxiv(&client, trimmed).await,
-        "web" => search_duckduckgo(&client, trimmed).await,
+        "wikipedia" => {
+            if allow_wiki {
+                search_wikipedia(&client, trimmed, &langs, limit).await
+            } else {
+                Vec::new()
+            }
+        }
+        "arxiv" => {
+            if allow_arxiv {
+                search_arxiv(&client, trimmed, limit).await
+            } else {
+                Vec::new()
+            }
+        }
+        "web" => {
+            if allow_web {
+                search_duckduckgo(&client, trimmed, limit).await
+            } else {
+                Vec::new()
+            }
+        }
         _ => {
-            let (wiki, arxiv, web) = tokio::join!(
-                search_wikipedia(&client, trimmed),
-                search_arxiv(&client, trimmed),
-                search_duckduckgo(&client, trimmed)
-            );
+            let wiki_fut = async {
+                if allow_wiki {
+                    search_wikipedia(&client, trimmed, &langs, limit).await
+                } else {
+                    Vec::new()
+                }
+            };
+            let arxiv_fut = async {
+                if allow_arxiv {
+                    search_arxiv(&client, trimmed, limit).await
+                } else {
+                    Vec::new()
+                }
+            };
+            let web_fut = async {
+                if allow_web {
+                    search_duckduckgo(&client, trimmed, limit).await
+                } else {
+                    Vec::new()
+                }
+            };
+            let (wiki, arxiv, web) = tokio::join!(wiki_fut, arxiv_fut, web_fut);
             let mut merged = Vec::new();
             let max_len = wiki.len().max(arxiv.len()).max(web.len());
             for i in 0..max_len {
@@ -506,6 +672,7 @@ pub async fn search_web_sources(
                     merged.push(item.clone());
                 }
             }
+            merged.truncate(limit * 2);
             merged
         }
     };
@@ -514,12 +681,14 @@ pub async fn search_web_sources(
 }
 
 async fn fetch_wikipedia_rich(client: &Client, url: &str) -> Option<ClippedArticle> {
+    let lang = extract_wiki_lang_from_url(url);
     let slug = url.split("/wiki/").nth(1)?.split('#').next()?.split('?').next()?;
     let decoded_title = urlencoding::decode(slug).ok()?.into_owned();
 
-    // Parse full Wikipedia HTML via MediaWiki API so we keep ALL live clickable wiki links!
+    // Parse full Wikipedia HTML via MediaWiki API in the article's exact language!
     let api_url = format!(
-        "https://en.wikipedia.org/w/api.php?action=parse&page={}&prop=text|displaytitle&redirects=1&format=json&formatversion=2",
+        "https://{}.wikipedia.org/w/api.php?action=parse&page={}&prop=text|displaytitle&redirects=1&format=json&formatversion=2",
+        lang,
         urlencoding::encode(&decoded_title)
     );
 
@@ -575,7 +744,8 @@ async fn fetch_wikipedia_rich(client: &Client, url: &str) -> Option<ClippedArtic
         }
 
         let tag = el.value().name();
-        let line = render_inline_markdown(el, "https://en.wikipedia.org/wiki/", true, &mut outbound_links);
+        let wiki_base = format!("https://{}.wikipedia.org/wiki/", lang);
+        let line = render_inline_markdown(el, &wiki_base, true, &mut outbound_links);
         if line.is_empty() {
             continue;
         }
@@ -628,7 +798,7 @@ async fn fetch_wikipedia_rich(client: &Client, url: &str) -> Option<ClippedArtic
     Some(ClippedArticle {
         title,
         url: url.to_string(),
-        domain: "en.wikipedia.org".to_string(),
+        domain: format!("{}.wikipedia.org", lang),
         source_kind: "wikipedia".to_string(),
         excerpt: if first_para.is_empty() {
             markdown.chars().take(260).collect()
@@ -1065,12 +1235,16 @@ async fn search_reddit_sentences(client: &Client, query: &str) -> Vec<SentenceMa
     out
 }
 
-async fn search_wikipedia_sentences(client: &Client, query: &str) -> Vec<SentenceMatchItem> {
+async fn search_wikipedia_sentences_lang(
+    client: Client,
+    query: String,
+    lang: String,
+) -> Vec<SentenceMatchItem> {
     let quoted = format!("\"{}\"", query);
     let encoded = urlencoding::encode(&quoted);
     let url = format!(
-        "https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch={}&gsrlimit=6&prop=extracts&exintro=1&explaintext=1&format=json&utf8=1",
-        encoded
+        "https://{}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch={}&gsrlimit=6&prop=extracts&exintro=1&explaintext=1&format=json&utf8=1",
+        lang, encoded
     );
 
     let resp = match client.get(&url).send().await {
@@ -1085,6 +1259,7 @@ async fn search_wikipedia_sentences(client: &Client, query: &str) -> Vec<Sentenc
         return Vec::new();
     };
 
+    let domain = format!("{}.wikipedia.org", lang);
     let mut out = Vec::new();
     for (page_id, page) in pages {
         let Some(title) = page.get("title").and_then(|v| v.as_str()) else {
@@ -1095,21 +1270,22 @@ async fn search_wikipedia_sentences(client: &Client, query: &str) -> Vec<Sentenc
         };
         let slug = title.replace(' ', "_");
         let page_url = format!(
-            "https://en.wikipedia.org/wiki/{}",
+            "https://{}.wikipedia.org/wiki/{}",
+            lang,
             urlencoding::encode(&slug)
         );
-        for (idx, sent) in extract_matching_sentences(extract, query, 2)
+        for (idx, sent) in extract_matching_sentences(extract, &query, 2)
             .into_iter()
             .enumerate()
         {
             out.push(SentenceMatchItem {
-                id: format!("wikisent-{}-{}", page_id, idx),
-                query: query.to_string(),
+                id: format!("wikisent-{}-{}-{}", lang, page_id, idx),
+                query: query.clone(),
                 sentence: sent,
                 source_title: title.to_string(),
                 author: None,
                 source_kind: "wikipedia".to_string(),
-                domain: "en.wikipedia.org".to_string(),
+                domain: domain.clone(),
                 url: page_url.clone(),
                 published: None,
             });
@@ -1118,17 +1294,77 @@ async fn search_wikipedia_sentences(client: &Client, query: &str) -> Vec<Sentenc
     out
 }
 
-pub async fn search_sentences_in_context(query: String) -> Result<Vec<SentenceMatchItem>, String> {
+async fn search_wikipedia_sentences(
+    client: &Client,
+    query: &str,
+    langs: &[String],
+) -> Vec<SentenceMatchItem> {
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, lang) in langs.iter().enumerate() {
+        let c = client.clone();
+        let q = query.to_string();
+        let l = lang.clone();
+        set.spawn(async move { (idx, search_wikipedia_sentences_lang(c, q, l).await) });
+    }
+    let mut buckets: Vec<Vec<SentenceMatchItem>> = vec![Vec::new(); langs.len()];
+    while let Some(res) = set.join_next().await {
+        if let Ok((idx, list)) = res {
+            if idx < buckets.len() {
+                buckets[idx] = list;
+            }
+        }
+    }
+    let mut merged = Vec::new();
+    let max_bucket = buckets.iter().map(|b| b.len()).max().unwrap_or(0);
+    for i in 0..max_bucket {
+        for b in &buckets {
+            if let Some(item) = b.get(i) {
+                merged.push(item.clone());
+            }
+        }
+    }
+    merged
+}
+
+pub async fn search_sentences_in_context(
+    query: String,
+    wikipedia_languages: Option<Vec<String>>,
+    max_results: Option<usize>,
+    sources: Option<SentenceSourceConfig>,
+) -> Result<Vec<SentenceMatchItem>, String> {
     let trimmed = query.trim();
     if trimmed.len() < 2 {
         return Ok(Vec::new());
     }
+    let langs = normalize_wiki_langs(wikipedia_languages);
+    let total_cap = max_results.unwrap_or(24).clamp(6, 50);
+    let allow_hn = sources.as_ref().and_then(|s| s.hacker_news).unwrap_or(true);
+    let allow_reddit = sources.as_ref().and_then(|s| s.reddit).unwrap_or(true);
+    let allow_wiki = sources.as_ref().and_then(|s| s.wikipedia).unwrap_or(true);
+
     let client = http_client()?;
-    let (hn, reddit, wiki) = tokio::join!(
-        search_hn_sentences(&client, trimmed),
-        search_reddit_sentences(&client, trimmed),
-        search_wikipedia_sentences(&client, trimmed)
-    );
+    let hn_fut = async {
+        if allow_hn {
+            search_hn_sentences(&client, trimmed).await
+        } else {
+            Vec::new()
+        }
+    };
+    let reddit_fut = async {
+        if allow_reddit {
+            search_reddit_sentences(&client, trimmed).await
+        } else {
+            Vec::new()
+        }
+    };
+    let wiki_fut = async {
+        if allow_wiki {
+            search_wikipedia_sentences(&client, trimmed, &langs).await
+        } else {
+            Vec::new()
+        }
+    };
+    let (hn, reddit, wiki) = tokio::join!(hn_fut, reddit_fut, wiki_fut);
 
     let mut merged: Vec<SentenceMatchItem> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1149,7 +1385,11 @@ pub async fn search_sentences_in_context(query: String) -> Result<Vec<SentenceMa
         }
     }
 
-    // Prioritize real human discussion/community usage first, then interleave Wikipedia examples
+    let human_cap = if allow_wiki {
+        (total_cap * 3 / 4).max(4)
+    } else {
+        total_cap
+    };
     let max_human = hn.len().max(reddit.len());
     for i in 0..max_human {
         if let Some(item) = hn.get(i) {
@@ -1158,12 +1398,12 @@ pub async fn search_sentences_in_context(query: String) -> Result<Vec<SentenceMa
         if let Some(item) = reddit.get(i) {
             push_unique(&mut merged, &mut seen, item.clone());
         }
-        if merged.len() >= 18 {
+        if merged.len() >= human_cap {
             break;
         }
     }
     for item in wiki {
-        if merged.len() >= 24 {
+        if merged.len() >= total_cap {
             break;
         }
         push_unique(&mut merged, &mut seen, item);

@@ -417,4 +417,112 @@ test.describe("Vault, Panels, Images, Sidebar UX & Tab Caching", () => {
 
     expect(errors).toEqual([]);
   });
+
+  test("Search settings support multiple Wikipedia languages and Settings search searches across every setting in all tabs", async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    const requestedWikiHosts: string[] = [];
+
+    await page.route(
+      /^https:\/\/([a-z-]+)\.wikipedia\.org\/w\/api\.php/,
+      async (route) => {
+        const url = new URL(route.request().url());
+        const host = url.hostname;
+        requestedWikiHosts.push(host);
+        const lang = host.split(".")[0];
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            query: {
+              search: [
+                {
+                  pageid: lang === "pt" ? 202 : 101,
+                  title:
+                    lang === "pt"
+                      ? "Transtorno bipolar"
+                      : "Bipolar disorder",
+                  snippet: `Result from ${host}`,
+                  timestamp: "2026-01-01T00:00:00Z",
+                },
+              ],
+            },
+          }),
+        });
+      }
+    );
+
+    await page.goto("/");
+
+    // 1. Open Settings and verify global search across ALL sections (e.g. "debounce" spans Search + Editor)
+    await page.keyboard.press("ControlOrMeta+,");
+    const settingsDialog = page.getByTestId("obsidian-settings-dialog");
+    await expect(settingsDialog).toBeVisible();
+
+    const settingsSearch = settingsDialog.getByLabel("Search settings");
+    await settingsSearch.fill("debounce");
+    const resultsPane = settingsDialog.getByTestId(
+      "settings-global-search-results"
+    );
+    await expect(resultsPane).toBeVisible();
+    await expect(resultsPane.getByText("Search typing debounce")).toBeVisible();
+    await expect(resultsPane.getByText("Typing autosave debounce")).toBeVisible();
+
+    // Global search for "wikipedia" finds matches across Search, Canvas, Hotkeys, Data, etc.
+    await settingsSearch.fill("wikipedia");
+    await expect(
+      resultsPane.getByText("Wikipedia languages", { exact: true })
+    ).toBeVisible();
+    await expect(
+      resultsPane.getByText("Auto-stack spawned Wikipedia links", { exact: true })
+    ).toBeVisible();
+
+    // 2. Toggle Portuguese directly inside the global search results!
+    const ptBtn = resultsPane.getByRole("button", {
+      name: "Wikipedia language Portuguese (pt)",
+    });
+    await ptBtn.click();
+    await expect(ptBtn).toHaveAttribute("aria-pressed", "true");
+
+    // Clear search and jump to Search section to add a custom language code ("es" or "sv")
+    await settingsSearch.fill("");
+    await settingsDialog
+      .getByRole("button", { name: "Search", exact: true })
+      .click();
+    await expect(settingsDialog.getByText("Search & Wikipedia")).toBeVisible();
+    await settingsDialog
+      .getByLabel("Add custom Wikipedia language code")
+      .fill("sv");
+    await settingsDialog.getByRole("button", { name: "Add language" }).click();
+    await expect(
+      settingsDialog.getByRole("button", { name: "Remove Wikipedia language sv" })
+    ).toBeVisible();
+
+    // Close settings
+    await page.keyboard.press("Escape");
+    await expect(settingsDialog).toBeHidden();
+
+    // 3. Open Search Omnibar (/) and verify multi-language Wikipedia query hits en, pt, AND sv!
+    await page.keyboard.press("/");
+    const omnibarDialog = page.getByRole("dialog");
+    const omnibarInput = omnibarDialog.getByPlaceholder(/Search Wikipedia/i);
+    await expect(omnibarInput).toBeVisible();
+    await omnibarInput.fill("bipolar");
+
+    await expect(
+      omnibarDialog.getByRole("button", { name: /wikipedia pt Transtorno bipolar/i })
+    ).toBeVisible();
+    await expect(
+      omnibarDialog.getByRole("button", { name: /wikipedia en Bipolar disorder/i })
+    ).toBeVisible();
+    await expect(
+      omnibarDialog.getByRole("button", { name: /wikipedia sv Bipolar disorder/i })
+    ).toBeVisible();
+    expect(requestedWikiHosts).toContain("en.wikipedia.org");
+    expect(requestedWikiHosts).toContain("pt.wikipedia.org");
+    expect(requestedWikiHosts).toContain("sv.wikipedia.org");
+
+    expect(errors).toEqual([]);
+  });
 });
