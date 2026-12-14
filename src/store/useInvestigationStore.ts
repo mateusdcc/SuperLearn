@@ -30,6 +30,8 @@ import {
   HighlightColor,
   HotkeyActionId,
   OmnibarSearchTab,
+  PdfHighlight,
+  PdfNodeModel,
   ResearchSubgoal,
   SentenceMatchItem,
   SourceHighlight,
@@ -55,7 +57,7 @@ import {
 } from "@/services/tauriBridge";
 
 export interface SelectedInspectorItem {
-  type: "note" | "source" | "archive" | "folder" | "image";
+  type: "note" | "source" | "archive" | "folder" | "image" | "pdf";
   id: string;
 }
 
@@ -66,6 +68,7 @@ interface HistorySnapshot {
   goals: GoalNodeModel[];
   flashcards: FlashcardDeckNodeModel[];
   images: CanvasImageModel[];
+  pdfs: PdfNodeModel[];
   symlinks: SymlinkNodeModel[];
   archives: ArchiveNodeModel[];
   edges: EvidenceEdge[];
@@ -250,6 +253,7 @@ function captureSnapshot(
     goals: session.goals || [],
     flashcards: session.flashcards || [],
     images: session.images || [],
+    pdfs: session.pdfs || [],
     symlinks: session.symlinks || [],
     archives: session.archives || [],
     edges: session.edges,
@@ -341,6 +345,7 @@ function createInitialSession(caseDef: CaseDefinition): CaseSessionState {
     goals: JSON.parse(JSON.stringify(caseDef.starterGoals || [])),
     flashcards: JSON.parse(JSON.stringify(caseDef.starterFlashcards || [])),
     images: JSON.parse(JSON.stringify(caseDef.starterImages || [])),
+    pdfs: JSON.parse(JSON.stringify(caseDef.starterPdfs || [])),
     symlinks: JSON.parse(JSON.stringify(caseDef.starterSymlinks || [])),
     archives: [],
     edges: caseDef.starterEdges.map((e) => ({ ...e })),
@@ -397,6 +402,7 @@ function normalizeSession(
     goals: Array.isArray(raw.goals) ? raw.goals : base.goals,
     flashcards: Array.isArray(raw.flashcards) ? raw.flashcards : base.flashcards,
     images: Array.isArray(raw.images) ? raw.images : base.images,
+    pdfs: Array.isArray(raw.pdfs) ? raw.pdfs : base.pdfs,
     symlinks: Array.isArray(raw.symlinks) ? raw.symlinks : base.symlinks,
     archives: Array.isArray(raw.archives) ? raw.archives : [],
     edges: Array.isArray(raw.edges) ? raw.edges : base.edges,
@@ -727,9 +733,55 @@ interface InvestigationStore {
   ) => void;
   deleteImageNode: (imageId: string) => void;
 
+  // PDF Document Nodes (interactive reader, highlights, figure/image extraction)
+  createPdfNode: (opts?: {
+    title?: string;
+    src?: string;
+    fileName?: string;
+    pageCount?: number;
+    extractedText?: string;
+    x?: number;
+    y?: number;
+  }) => PdfNodeModel;
+  updatePdfNode: (
+    pdfId: string,
+    patch: Partial<
+      Pick<
+        PdfNodeModel,
+        | "title"
+        | "src"
+        | "fileName"
+        | "pageCount"
+        | "currentPage"
+        | "zoom"
+        | "userNote"
+        | "extractedText"
+      >
+    >
+  ) => void;
+  deletePdfNode: (pdfId: string) => void;
+  addPdfHighlight: (
+    pdfId: string,
+    highlight: Omit<PdfHighlight, "id" | "createdAt">
+  ) => PdfHighlight | null;
+  removePdfHighlight: (pdfId: string, highlightId: string) => void;
+  extractPdfQuoteToNote: (
+    pdfId: string,
+    page: number,
+    text: string,
+    color?: HighlightColor
+  ) => FieldNote | null;
+  spawnImageFromPdf: (
+    pdfId: string,
+    page: number,
+    title: string,
+    src: string,
+    dims?: { naturalWidth?: number; naturalHeight?: number }
+  ) => CanvasImageModel | null;
+
   // Physical file & folder reorganization across folders/subfolders
   moveItemToFolder: (
-    kind: "note" | "source" | "goal" | "flashcard" | "image" | "archive" | "symlink",
+    kind: "note" | "source" | "goal" | "flashcard" | "image" | "pdf" | "archive" | "symlink",
     itemId: string,
     sourceCaseId: string,
     targetCaseId: string,
@@ -1292,6 +1344,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
             goals: prevSnap.goals,
             flashcards: prevSnap.flashcards,
             images: prevSnap.images,
+            pdfs: prevSnap.pdfs || [],
             symlinks: prevSnap.symlinks || [],
             archives: prevSnap.archives,
             edges: prevSnap.edges,
@@ -1348,6 +1401,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
             goals: nextSnap.goals,
             flashcards: nextSnap.flashcards,
             images: nextSnap.images,
+            pdfs: nextSnap.pdfs || [],
             symlinks: nextSnap.symlinks || [],
             archives: nextSnap.archives,
             edges: nextSnap.edges,
@@ -1494,6 +1548,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
             starterGoals: [],
             starterFlashcards: [],
             starterImages: [],
+            starterPdfs: [],
             starterSymlinks: [],
             starterEdges: [],
             starterGroups: [],
@@ -2921,6 +2976,275 @@ export const useInvestigationStore = create<InvestigationStore>()(
           }
         },
 
+        createPdfNode: (opts) => {
+          pushCheckpointInternal("add PDF");
+          const session = get().getActiveSession();
+          const num = (session.pdfs || []).length + 1;
+          const pdf: PdfNodeModel = {
+            id: uid("pdf"),
+            title: opts?.title?.trim() || `PDF Document ${num}`,
+            src: opts?.src || "",
+            fileName: opts?.fileName || "",
+            pageCount: opts?.pageCount || 0,
+            currentPage: 1,
+            zoom: 1,
+            highlights: [],
+            userNote: "",
+            extractedText: opts?.extractedText || "",
+            createdAt: new Date().toISOString(),
+          };
+          const baseX = opts?.x ?? 200 + ((session.pdfs || []).length % 4) * 56;
+          const baseY = opts?.y ?? 140 + ((session.pdfs || []).length % 4) * 48;
+
+          updateActiveSession((cur) => {
+            const activeArchId = get().activeArchiveId;
+            return {
+              ...cur,
+              pdfs: [pdf, ...(cur.pdfs || [])],
+              archives: activeArchId
+                ? (cur.archives || []).map((a) =>
+                    a.id === activeArchId && !a.memberIds.includes(pdf.id)
+                      ? { ...a, memberIds: [...a.memberIds, pdf.id] }
+                      : a
+                  )
+                : cur.archives || [],
+              cardLayouts: {
+                ...cur.cardLayouts,
+                [pdf.id]: {
+                  x: baseX,
+                  y: baseY,
+                  width: 460,
+                  height: 580,
+                  color: "white",
+                  manuallyMoved: false,
+                },
+              },
+            };
+          });
+          set({ selectedCanvasIds: [pdf.id] });
+          return pdf;
+        },
+
+        updatePdfNode: (pdfId, patch) =>
+          updateActiveSession((session) => ({
+            ...session,
+            pdfs: (session.pdfs || []).map((p) =>
+              p.id === pdfId ? { ...p, ...patch } : p
+            ),
+          })),
+
+        deletePdfNode: (pdfId) => {
+          pushCheckpointInternal("delete PDF");
+          updateActiveSession((session) => {
+            const nextLayouts = { ...session.cardLayouts };
+            delete nextLayouts[pdfId];
+            return {
+              ...session,
+              pdfs: (session.pdfs || []).filter((p) => p.id !== pdfId),
+              archives: (session.archives || []).map((a) => ({
+                ...a,
+                memberIds: a.memberIds.filter((mid) => mid !== pdfId),
+              })),
+              cardLayouts: nextLayouts,
+              edges: session.edges.filter(
+                (e) => e.source !== pdfId && e.target !== pdfId
+              ),
+            };
+          });
+          const sel = get().selectedItem;
+          if (sel?.type === "pdf" && sel.id === pdfId) {
+            set({ selectedItem: null });
+          }
+        },
+
+        addPdfHighlight: (pdfId, highlight) => {
+          const clean = highlight.text.trim();
+          if (!clean) return null;
+          pushCheckpointInternal("highlight PDF text");
+          const created: PdfHighlight = {
+            id: uid("pdfhl"),
+            page: highlight.page,
+            text: clean,
+            color: highlight.color,
+            rects: highlight.rects || [],
+            note: highlight.note,
+            createdAt: new Date().toISOString(),
+          };
+          updateActiveSession((session) => ({
+            ...session,
+            pdfs: (session.pdfs || []).map((p) =>
+              p.id === pdfId
+                ? { ...p, highlights: [...(p.highlights || []), created] }
+                : p
+            ),
+          }));
+          return created;
+        },
+
+        removePdfHighlight: (pdfId, highlightId) => {
+          pushCheckpointInternal("remove PDF highlight");
+          updateActiveSession((session) => ({
+            ...session,
+            pdfs: (session.pdfs || []).map((p) =>
+              p.id === pdfId
+                ? {
+                    ...p,
+                    highlights: (p.highlights || []).filter(
+                      (h) => h.id !== highlightId
+                    ),
+                  }
+                : p
+            ),
+          }));
+        },
+
+        extractPdfQuoteToNote: (pdfId, page, text) => {
+          const clean = text.trim();
+          if (!clean) return null;
+          const session = get().getActiveSession();
+          const pdf = (session.pdfs || []).find((p) => p.id === pdfId);
+          if (!pdf) return null;
+
+          pushCheckpointInternal(`extract quote from "${pdf.title}"`);
+          const pdfAbs = getAbsolutePos(pdfId, session.cardLayouts, session.groups);
+          const noteId = uid("note");
+          const defaultColor = get().appSettings.defaultNoteColor || "sage";
+          const safeQuote = escapeHtml(clean);
+          const html = `<blockquote><p>${safeQuote}</p></blockquote><p><em>Source: ${escapeHtml(pdf.title)} (p. ${page})</em></p><p></p>`;
+          const note: FieldNote = {
+            id: noteId,
+            title: `${pdf.title} · p.${page}`,
+            html,
+            plainText: `${clean}\nSource: ${pdf.title} (p. ${page})`,
+            tags: ["pdf-excerpt"],
+            color: defaultColor,
+            citedSourceIds: [],
+            pinnedToCanvas: true,
+            updatedAt: new Date().toISOString(),
+          };
+          const noteX = Math.round(pdfAbs.x + pdfAbs.width + 64);
+          const existingCount = session.edges.filter(
+            (e) => e.source === pdfId
+          ).length;
+          const noteY = Math.round(pdfAbs.y + existingCount * 42);
+
+          updateActiveSession((cur) => {
+            const activeArchId = get().activeArchiveId;
+            return {
+              ...cur,
+              notes: [note, ...cur.notes],
+              archives: activeArchId
+                ? (cur.archives || []).map((a) =>
+                    a.id === activeArchId && !a.memberIds.includes(note.id)
+                      ? { ...a, memberIds: [...a.memberIds, note.id] }
+                      : a
+                  )
+                : cur.archives || [],
+              cardLayouts: {
+                ...cur.cardLayouts,
+                [note.id]: {
+                  x: noteX,
+                  y: noteY,
+                  width: 340,
+                  height: 240,
+                  color: defaultColor,
+                  spawnedFromId: pdfId,
+                  manuallyMoved: false,
+                },
+              },
+              edges: [
+                ...cur.edges,
+                {
+                  id: uid("edge"),
+                  source: pdfId,
+                  target: note.id,
+                  sourceHandle: "right",
+                  targetHandle: "left",
+                  kind: "CITES",
+                  label: `quote p.${page}`,
+                },
+              ],
+            };
+          });
+          set({
+            selectedCanvasIds: [note.id],
+            selectedItem: { type: "note", id: note.id },
+          });
+          return note;
+        },
+
+        spawnImageFromPdf: (pdfId, page, title, src, dims) => {
+          const session = get().getActiveSession();
+          const pdf = (session.pdfs || []).find((p) => p.id === pdfId);
+          if (!pdf) return null;
+
+          pushCheckpointInternal(`extract image from "${pdf.title}"`);
+          const pdfAbs = getAbsolutePos(pdfId, session.cardLayouts, session.groups);
+          const img: CanvasImageModel = {
+            id: uid("img"),
+            title: title || `${pdf.title} · Fig p.${page}`,
+            src,
+            caption: `Extracted from ${pdf.title} (page ${page})`,
+            naturalWidth: dims?.naturalWidth,
+            naturalHeight: dims?.naturalHeight,
+            createdAt: new Date().toISOString(),
+          };
+          const aspect =
+            dims?.naturalWidth && dims?.naturalHeight
+              ? dims.naturalWidth / dims.naturalHeight
+              : 1.35;
+          const width = Math.round(Math.min(460, Math.max(260, 340)));
+          const height = Math.round(
+            Math.min(460, Math.max(200, Math.round(width / aspect) + 46))
+          );
+          const existingCount = session.edges.filter(
+            (e) => e.source === pdfId
+          ).length;
+          const imgX = Math.round(pdfAbs.x + pdfAbs.width + 64);
+          const imgY = Math.round(pdfAbs.y + existingCount * 46);
+
+          updateActiveSession((cur) => {
+            const activeArchId = get().activeArchiveId;
+            return {
+              ...cur,
+              images: [img, ...(cur.images || [])],
+              archives: activeArchId
+                ? (cur.archives || []).map((a) =>
+                    a.id === activeArchId && !a.memberIds.includes(img.id)
+                      ? { ...a, memberIds: [...a.memberIds, img.id] }
+                      : a
+                  )
+                : cur.archives || [],
+              cardLayouts: {
+                ...cur.cardLayouts,
+                [img.id]: {
+                  x: imgX,
+                  y: imgY,
+                  width,
+                  height,
+                  color: "white",
+                  spawnedFromId: pdfId,
+                  manuallyMoved: false,
+                },
+              },
+              edges: [
+                ...cur.edges,
+                {
+                  id: uid("edge"),
+                  source: pdfId,
+                  target: img.id,
+                  sourceHandle: "right",
+                  targetHandle: "left",
+                  kind: "DERIVES",
+                  label: `fig p.${page}`,
+                },
+              ],
+            };
+          });
+          set({ selectedCanvasIds: [img.id] });
+          return img;
+        },
+
         moveItemToFolder: (
           kind,
           itemId,
@@ -3017,6 +3341,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
             const movedGoals = (srcSession.goals || []).filter((g) => allMovedIds.has(g.id));
             const movedFlashcards = (srcSession.flashcards || []).filter((f) => allMovedIds.has(f.id));
             const movedImages = (srcSession.images || []).filter((i) => allMovedIds.has(i.id));
+            const movedPdfs = (srcSession.pdfs || []).filter((p) => allMovedIds.has(p.id));
             const movedSymlinks = (srcSession.symlinks || []).filter((sy) => allMovedIds.has(sy.id));
             const movedArchives = (srcSession.archives || [])
               .filter((a) => movedArchIds.has(a.id))
@@ -3045,6 +3370,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
               goals: (srcSession.goals || []).filter((g) => !allMovedIds.has(g.id)),
               flashcards: (srcSession.flashcards || []).filter((f) => !allMovedIds.has(f.id)),
               images: (srcSession.images || []).filter((i) => !allMovedIds.has(i.id)),
+              pdfs: (srcSession.pdfs || []).filter((p) => !allMovedIds.has(p.id)),
               symlinks: (srcSession.symlinks || []).filter((sy) => !allMovedIds.has(sy.id)),
               archives: (srcSession.archives || [])
                 .filter((a) => !movedArchIds.has(a.id))
@@ -3071,6 +3397,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
               goals: [...movedGoals, ...(dstSession.goals || [])],
               flashcards: [...movedFlashcards, ...(dstSession.flashcards || [])],
               images: [...movedImages, ...(dstSession.images || [])],
+              pdfs: [...movedPdfs, ...(dstSession.pdfs || [])],
               symlinks: [...movedSymlinks, ...(dstSession.symlinks || [])],
               archives: [...updatedDstArchives, ...movedArchives],
               edges: [...dstSession.edges, ...movedEdges],
@@ -3185,6 +3512,11 @@ export const useInvestigationStore = create<InvestigationStore>()(
             if (!item) return false;
             nextSrc = { ...nextSrc, images: (srcSession.images || []).filter((i) => i.id !== itemId) };
             nextDst = { ...nextDst, images: [item, ...(dstSession.images || [])] };
+          } else if (kind === "pdf") {
+            const item = (srcSession.pdfs || []).find((p) => p.id === itemId);
+            if (!item) return false;
+            nextSrc = { ...nextSrc, pdfs: (srcSession.pdfs || []).filter((p) => p.id !== itemId) };
+            nextDst = { ...nextDst, pdfs: [item, ...(dstSession.pdfs || [])] };
           } else if (kind === "symlink") {
             const item = (srcSession.symlinks || []).find((sy) => sy.id === itemId);
             if (!item) return false;
@@ -3336,6 +3668,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
             (targetKind === "goal" && (targetSession.goals || []).some((g) => g.id === targetId)) ||
             (targetKind === "flashcard" && (targetSession.flashcards || []).some((f) => f.id === targetId)) ||
             (targetKind === "image" && (targetSession.images || []).some((i) => i.id === targetId)) ||
+            (targetKind === "pdf" && (targetSession.pdfs || []).some((p) => p.id === targetId)) ||
             (targetKind === "archive" && (targetSession.archives || []).some((a) => a.id === targetId));
           if (!exists) return null;
 
@@ -4681,6 +5014,9 @@ export const useInvestigationStore = create<InvestigationStore>()(
               images: (session.images || []).filter(
                 (img) => !idSet.has(img.id)
               ),
+              pdfs: (session.pdfs || []).filter(
+                (p) => !idSet.has(p.id)
+              ),
               symlinks: (session.symlinks || []).filter(
                 (sy) => !idSet.has(sy.id)
               ),
@@ -4953,6 +5289,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
               ...session.goals.map((g) => g.id),
               ...session.flashcards.map((f) => f.id),
               ...(session.images || []).map((i) => i.id),
+              ...(session.pdfs || []).map((p) => p.id),
               ...(session.symlinks || []).map((sy) => sy.id),
             ].filter((id) => visibleIds.has(id));
             const validCardIds = new Set(allIds);

@@ -9,6 +9,7 @@ import {
   Copy,
   ExternalLink,
   FilePlus2,
+  FileUp,
   FolderMinus,
   FolderOpen,
   FolderPlus,
@@ -52,6 +53,7 @@ export type ContextMenuTarget =
   | { kind: "goal"; x: number; y: number; nodeId: string }
   | { kind: "flashcard"; x: number; y: number; nodeId: string }
   | { kind: "image"; x: number; y: number; nodeId: string }
+  | { kind: "pdf"; x: number; y: number; nodeId: string }
   | { kind: "archive"; x: number; y: number; nodeId: string }
   | { kind: "symlink"; x: number; y: number; nodeId: string }
   | { kind: "group"; x: number; y: number; groupId: string }
@@ -83,6 +85,7 @@ export interface CanvasContextMenuActions {
   onCreateGoalAt: (pos: { x: number; y: number }) => void;
   onCreateFlashcardAt: (pos: { x: number; y: number }) => void;
   onAddImageAt: (pos: { x: number; y: number }) => void;
+  onAddPdfAt: (pos: { x: number; y: number }) => void;
   onCreateGroupAt: (pos: { x: number; y: number }) => void;
   onOpenAiOrganize: () => void;
   onForceArrange: () => void;
@@ -100,7 +103,7 @@ export interface CanvasContextMenuActions {
   undoLabel?: string;
 
   // Card / Node actions
-  onOpenInspector: (kind: "browser" | "note" | "image", id: string) => void;
+  onOpenInspector: (kind: "browser" | "note" | "image" | "pdf", id: string) => void;
   onToggleBrowserNotePanel: (sourceId: string) => void;
   onHighlightSelection: (sourceId: string) => void;
   onSearchInSentencesFromCard: (sourceId: string) => void;
@@ -131,7 +134,7 @@ export interface CanvasContextMenuActions {
   onAddArchiveOutputQuick: (archiveId: string) => void;
   onUnarchive: (archiveId: string) => void;
   onDeleteNode: (
-    kind: "browser" | "note" | "goal" | "flashcard" | "image" | "symlink",
+    kind: "browser" | "note" | "goal" | "flashcard" | "image" | "pdf" | "symlink",
     id: string
   ) => void;
   onDeleteMulti: (ids: string[]) => void;
@@ -267,6 +270,11 @@ export function CanvasContextMenu({
             icon={<ImagePlus className="h-3.5 w-3.5 text-emerald-600" />}
             label="Add image here…"
             onClick={() => run(() => actions.onAddImageAt(target.flowPos))}
+          />
+          <MenuItem
+            icon={<FileUp className="h-3.5 w-3.5 text-rose-600" />}
+            label="Add PDF here…"
+            onClick={() => run(() => actions.onAddPdfAt(target.flowPos))}
           />
           <MenuItem
             icon={<FolderPlus className="h-3.5 w-3.5 text-violet-600" />}
@@ -886,6 +894,100 @@ export function CanvasContextMenu({
               shortcut="⌫"
               onClick={() =>
                 run(() => actions.onDeleteNode("image", target.nodeId))
+              }
+            />
+          </>
+        );
+      })()}
+
+      {/* 4B-3. PDF DOCUMENT NODE */}
+      {target.kind === "pdf" && (() => {
+        const meta = actions.getNodeMeta(target.nodeId);
+        return (
+          <>
+            <MenuItem
+              icon={<Maximize2 className="h-3.5 w-3.5 text-rose-600" />}
+              label="Open in full PDF reader"
+              shortcut="↵"
+              onClick={() =>
+                run(() => actions.onOpenInspector("pdf", target.nodeId))
+              }
+            />
+            <MenuItem
+              icon={<ArrowRight className="h-3.5 w-3.5 text-emerald-600" />}
+              label="Chain follow-up note"
+              shortcut="Tab"
+              onClick={() => run(() => actions.onChainForward(target.nodeId))}
+            />
+            <MenuItem
+              icon={<Link2 className="h-3.5 w-3.5 text-zinc-500" />}
+              label="Link to another card..."
+              shortcut="L"
+              onClick={() => run(() => actions.onStartLinkMode(target.nodeId))}
+            />
+            <MenuDivider />
+            <ColorRow
+              active={meta.color}
+              onPick={(c) => run(() => actions.onSetColor([target.nodeId], c))}
+            />
+            {meta.inGroup ? (
+              <MenuItem
+                icon={<FolderMinus className="h-3.5 w-3.5 text-zinc-500" />}
+                label="Remove from section"
+                onClick={() =>
+                  run(() => actions.onRemoveFromGroup(target.nodeId))
+                }
+              />
+            ) : (
+              <MenuItem
+                icon={<FolderPlus className="h-3.5 w-3.5 text-zinc-500" />}
+                label="Wrap in section group"
+                shortcut="G"
+                onClick={() => run(() => actions.onGroupIds([target.nodeId]))}
+              />
+            )}
+            <MenuItem
+              icon={<Link2 className="h-3.5 w-3.5 text-indigo-600" />}
+              label="Create symlink here"
+              onClick={() =>
+                run(() => actions.onCreateSymlinkHere("pdf", target.nodeId))
+              }
+            />
+            <MenuItem
+              icon={<FolderPlus className="h-3.5 w-3.5 text-indigo-600" />}
+              label="Symlink to folder / archive…"
+              onClick={() =>
+                run(() => actions.onSymlinkToFolder("pdf", target.nodeId))
+              }
+            />
+            <MenuItem
+              icon={<ChevronDown className="h-3.5 w-3.5 text-zinc-500" />}
+              label={meta.collapsed ? "Expand PDF" : "Collapse PDF"}
+              shortcut="M"
+              onClick={() => run(() => actions.onToggleCollapse(target.nodeId))}
+            />
+            <MenuItem
+              icon={<Archive className="h-3.5 w-3.5 text-amber-700" />}
+              label="Collapse into Archive note"
+              shortcut="⇧G"
+              onClick={() =>
+                run(() => actions.onCollapseIntoArchive([target.nodeId]))
+              }
+            />
+            <MenuItem
+              icon={<ZoomIn className="h-3.5 w-3.5 text-zinc-500" />}
+              label="Zoom to PDF"
+              shortcut="Z"
+              onClick={() => run(() => actions.onZoomToNode(target.nodeId))}
+            />
+            <MenuDivider />
+            <MenuItem
+              danger
+              icon={<Trash2 className="h-3.5 w-3.5" />}
+              label="Delete PDF"
+              shortcut="⌫"
+              onClick={() =>
+                run(() => actions.onDeleteNode("pdf", target.nodeId))
               }
             />
           </>

@@ -244,6 +244,7 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry
     let new_goal = MenuItemBuilder::with_id("new-goal", "New Goal / Checklist").build(app)?;
     let new_flashcard =
         MenuItemBuilder::with_id("new-flashcard", "New Flashcard Stack").build(app)?;
+    let add_pdf = MenuItemBuilder::with_id("add-pdf", "Add PDF to Canvas…").build(app)?;
     let ai_organize =
         MenuItemBuilder::with_id("ai-organize", "Organize Canvas with AI…").build(app)?;
     let arrange_tree =
@@ -254,6 +255,7 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry
         .item(&new_goal)
         .item(&new_flashcard)
         .item(&add_image)
+        .item(&add_pdf)
         .separator()
         .item(&ai_organize)
         .item(&arrange_tree)

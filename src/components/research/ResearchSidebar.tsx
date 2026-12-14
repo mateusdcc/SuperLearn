@@ -21,6 +21,7 @@ import {
   Copy,
   FilePlus2,
   FileText,
+  FileUp,
   Folder,
   FolderInput,
   FolderOpen,
@@ -68,7 +69,7 @@ const CLUSTER_TONES: Record<CardColor, string> = {
 };
 const CONNECTION_TONES: CardColor[] = ["sky", "sage", "lavender", "yellow", "rose"];
 
-type MovableKind = "note" | "source" | "goal" | "flashcard" | "image" | "archive" | "symlink";
+type MovableKind = "note" | "source" | "goal" | "flashcard" | "image" | "pdf" | "archive" | "symlink";
 
 interface DragMovePayload {
   kind: MovableKind;
@@ -166,6 +167,7 @@ type ExplorerScope = {
   goals: CaseSessionState["goals"];
   flashcards: CaseSessionState["flashcards"];
   images: CaseSessionState["images"];
+  pdfs: NonNullable<CaseSessionState["pdfs"]>;
   symlinks: NonNullable<CaseSessionState["symlinks"]>;
 };
 
@@ -188,6 +190,7 @@ function indexFolder(root: CaseDefinition, session: CaseSessionState | undefined
     session?.goals,
     session?.flashcards,
     session?.images,
+    session?.pdfs,
     session?.symlinks,
   ];
   const cached = folderIndexCache.get(root);
@@ -203,6 +206,7 @@ function indexFolder(root: CaseDefinition, session: CaseSessionState | undefined
   const goals = session?.goals ?? root.starterGoals ?? [];
   const flashcards = session?.flashcards ?? root.starterFlashcards ?? [];
   const images = session?.images ?? root.starterImages ?? [];
+  const pdfs = session?.pdfs ?? root.starterPdfs ?? [];
   const symlinks = session?.symlinks ?? root.starterSymlinks ?? [];
   const allFiles = [
     ...notes,
@@ -210,6 +214,7 @@ function indexFolder(root: CaseDefinition, session: CaseSessionState | undefined
     ...goals,
     ...flashcards,
     ...images,
+    ...pdfs,
     ...symlinks.map((sy) => ({ id: sy.id, title: sy.alias || "Symlink" })),
   ];
   const children = new Map<string | null, ExplorerScope>();
@@ -224,6 +229,7 @@ function indexFolder(root: CaseDefinition, session: CaseSessionState | undefined
         goals: [],
         flashcards: [],
         images: [],
+        pdfs: [],
         symlinks: [],
       };
       children.set(id, scope);
@@ -241,6 +247,7 @@ function indexFolder(root: CaseDefinition, session: CaseSessionState | undefined
   for (const goal of goals) getScope(owner.get(goal.id) ?? null).goals.push(goal);
   for (const deck of flashcards) getScope(owner.get(deck.id) ?? null).flashcards.push(deck);
   for (const img of images) getScope(owner.get(img.id) ?? null).images.push(img);
+  for (const pdf of pdfs) getScope(owner.get(pdf.id) ?? null).pdfs.push(pdf);
   for (const sym of symlinks) getScope(owner.get(sym.id) ?? null).symlinks.push(sym);
 
   const adjacency = new Map<string, string[]>();
@@ -551,6 +558,8 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
   );
   const updateImageNode = useInvestigationStore((s) => s.updateImageNode);
   const deleteImageNode = useInvestigationStore((s) => s.deleteImageNode);
+  const updatePdfNode = useInvestigationStore((s) => s.updatePdfNode);
+  const deletePdfNode = useInvestigationStore((s) => s.deletePdfNode);
   const cloneSource = useInvestigationStore((s) => s.cloneSource);
   const createSymlinkNode = useInvestigationStore((s) => s.createSymlinkNode);
   const deleteSymlinkNode = useInvestigationStore((s) => s.deleteSymlinkNode);
@@ -579,7 +588,7 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
 
   // Inline rename prompt
   const [renaming, setRenaming] = useState<{
-    kind: "root" | "archive" | "note" | "image";
+    kind: "root" | "archive" | "note" | "image" | "pdf";
     caseId?: string;
     id: string;
     draft: string;
@@ -628,7 +637,7 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
   };
 
   const openInspector = (
-    type: "note" | "source" | "archive" | "folder" | "image",
+    type: "note" | "source" | "archive" | "folder" | "image" | "pdf",
     id: string
   ) => {
     setSelectedItem({ type, id });
@@ -706,6 +715,11 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
           selectCase(renaming.caseId);
         }
         updateImageNode(renaming.id, { title: clean });
+      } else if (renaming.kind === "pdf") {
+        if (renaming.caseId && renaming.caseId !== activeCaseId) {
+          selectCase(renaming.caseId);
+        }
+        updatePdfNode(renaming.id, { title: clean });
       }
       toast.success(`Renamed to "${clean}"`);
     }
@@ -824,6 +838,7 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
           matches(deck) || deck.category.toLowerCase().includes(normalizedFilter)
       ) ?? [];
     const scopedImages = scope?.images.filter(matches) ?? [];
+    const scopedPdfs = scope?.pdfs.filter(matches) ?? [];
     const scopedSymlinks = (scope?.symlinks ?? []).map((sym) => {
       const targetSess = sessions[sym.targetCaseId];
       const liveTitle =
@@ -833,6 +848,7 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
         (targetSess?.goals || []).find((g) => g.id === sym.targetId)?.title ||
         (targetSess?.flashcards || []).find((f) => f.id === sym.targetId)?.title ||
         (targetSess?.images || []).find((i) => i.id === sym.targetId)?.title ||
+        (targetSess?.pdfs || []).find((p) => p.id === sym.targetId)?.title ||
         (targetSess?.archives || []).find((a) => a.id === sym.targetId)?.title ||
         "Missing Target";
       return { sym, title: liveTitle };
@@ -1083,6 +1099,61 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
         ),
       ] as const),
 
+      ...scopedPdfs.map((pdf) => [
+        pdf.id,
+        () => (
+          <ExplorerFileRow
+            key={pdf.id}
+            selected={
+              isRootActive &&
+              selectedItem?.type === "pdf" &&
+              selectedItem.id === pdf.id
+            }
+            icon={<FileText className="h-3.5 w-3.5 text-rose-600/85" />}
+            title={pdf.title}
+            badge={pdf.pageCount ? `${pdf.pageCount}p` : "PDF"}
+            isRenaming={renaming?.kind === "pdf" && renaming.id === pdf.id}
+            renameDraft={renaming?.draft}
+            onRenameChange={(draft) =>
+              setRenaming((prev) => (prev ? { ...prev, draft } : null))
+            }
+            onRenameCommit={handleCommitRename}
+            onRenameCancel={() => setRenaming(null)}
+            onDragStart={(e) =>
+              startDragItem(e, {
+                kind: "pdf",
+                itemId: pdf.id,
+                sourceCaseId: rootDef.id,
+                title: pdf.title,
+              })
+            }
+            onClick={() =>
+              navigateWorkspace(
+                { caseId: rootDef.id, archiveId: scopeArchiveId, mode: "canvas" },
+                () => {
+                  setSelectedCanvasIds([pdf.id]);
+                  openInspector("pdf", pdf.id);
+                }
+              )
+            }
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setMenuTarget({
+                kind: "file",
+                x: e.clientX,
+                y: e.clientY,
+                fileKind: "pdf",
+                itemId: pdf.id,
+                title: pdf.title,
+                rootDef,
+                scopeArchiveId,
+              });
+            }}
+          />
+        ),
+      ] as const),
+
       ...scopedSymlinks.map(({ sym, title: symTitle }) => [
         sym.id,
         () => (
@@ -1112,6 +1183,7 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
                   if (sym.targetKind === "note") openInspector("note", sym.targetId);
                   else if (sym.targetKind === "source") openInspector("source", sym.targetId);
                   else if (sym.targetKind === "image") openInspector("image", sym.targetId);
+                  else if (sym.targetKind === "pdf") openInspector("pdf", sym.targetId);
                   else if (sym.targetKind === "archive") openInspector("archive", sym.targetId);
                 }
               );
@@ -1669,6 +1741,17 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
                 })
               }
             />
+            <SidebarMenuItem
+              icon={<FileUp className="h-3.5 w-3.5 text-rose-600" />}
+              label="Add PDF to canvas…"
+              onClick={() =>
+                runMenuAction(() => {
+                  navigateWorkspace({ mode: "canvas" }, () => {
+                    window.dispatchEvent(new CustomEvent("superlearn:add-pdf"));
+                  });
+                })
+              }
+            />
             <SidebarMenuSeparator />
             <SidebarMenuItem
               icon={<ChevronsUpDown className="h-3.5 w-3.5 text-zinc-500" />}
@@ -1943,7 +2026,8 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
                         if (
                           menuTarget.fileKind === "note" ||
                           menuTarget.fileKind === "source" ||
-                          menuTarget.fileKind === "image"
+                          menuTarget.fileKind === "image" ||
+                          menuTarget.fileKind === "pdf"
                         ) {
                           openInspector(menuTarget.fileKind, menuTarget.itemId);
                         }
@@ -2002,14 +2086,16 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
                 }
               />
             )}
-            {(menuTarget.fileKind === "note" || menuTarget.fileKind === "image") && (
+            {(menuTarget.fileKind === "note" ||
+              menuTarget.fileKind === "image" ||
+              menuTarget.fileKind === "pdf") && (
               <SidebarMenuItem
                 icon={<Pencil className="h-3.5 w-3.5 text-zinc-500" />}
                 label="Rename"
                 onClick={() =>
                   runMenuAction(() =>
                     setRenaming({
-                      kind: menuTarget.fileKind as "note" | "image",
+                      kind: menuTarget.fileKind as "note" | "image" | "pdf",
                       caseId: menuTarget.rootDef.id,
                       id: menuTarget.itemId,
                       draft: menuTarget.title,
@@ -2062,6 +2148,9 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
                   } else if (menuTarget.fileKind === "image") {
                     deleteImageNode(menuTarget.itemId);
                     toast.info("Deleted image");
+                  } else if (menuTarget.fileKind === "pdf") {
+                    deletePdfNode(menuTarget.itemId);
+                    toast.info("Deleted PDF");
                   } else if (menuTarget.fileKind === "symlink") {
                     deleteSymlinkNode(menuTarget.itemId);
                     toast.info("Removed symlink (original preserved)");

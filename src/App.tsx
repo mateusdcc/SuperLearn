@@ -211,6 +211,11 @@ export function App() {
             window.dispatchEvent(new CustomEvent("superlearn:add-image"));
           });
           break;
+        case "add-pdf":
+          navigateWorkspace({ mode: "canvas" }, () => {
+            window.dispatchEvent(new CustomEvent("superlearn:add-pdf"));
+          });
+          break;
         case "reveal-vault": {
           const vp = store.activeVault?.path;
           if (vp) {

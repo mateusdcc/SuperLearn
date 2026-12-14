@@ -28,6 +28,7 @@ import {
   ArrowLeft,
   Check,
   ChevronRight,
+  FileUp,
   FolderPlus,
   Hand,
   ImagePlus,
@@ -58,6 +59,7 @@ import {
   FlashcardDeckNodeModel,
   GoalNodeModel,
   HighlightColor,
+  PdfNodeModel,
   ResearchSubgoal,
   SymlinkNodeModel,
   SymlinkTargetKind,
@@ -66,6 +68,10 @@ import {
   extractImageFilesFromDataTransfer,
   ingestImageBlobToVault,
 } from "@/lib/imageAssets";
+import {
+  extractPdfFilesFromDataTransfer,
+  ingestPdfFileToVault,
+} from "@/lib/pdfAssets";
 import {
   ArchiveNodeData,
   ArchiveSpatialNode,
@@ -82,6 +88,8 @@ import {
   ImageSpatialNode,
   NoteNodeData,
   NoteSpatialNode,
+  PdfNodeData,
+  PdfSpatialNode,
   SymlinkNodeData,
   SymlinkSpatialNode,
 } from "./SpatialNodes";
@@ -124,6 +132,7 @@ const nodeTypes = {
   goalCard: GoalChecklistNode,
   flashcardCard: FlashcardStackNode,
   imageCard: ImageSpatialNode,
+  pdfCard: PdfSpatialNode,
   symlinkCard: SymlinkSpatialNode,
   archiveCard: ArchiveSpatialNode,
 };
@@ -142,6 +151,7 @@ const EMPTY_ARCHIVES: ArchiveNodeModel[] = [];
 const EMPTY_GOALS: GoalNodeModel[] = [];
 const EMPTY_FLASHCARDS: FlashcardDeckNodeModel[] = [];
 const EMPTY_IMAGES: CanvasImageModel[] = [];
+const EMPTY_PDFS: PdfNodeModel[] = [];
 const EMPTY_SYMLINKS: SymlinkNodeModel[] = [];
 const EMPTY_SUBGOALS: ResearchSubgoal[] = [];
 
@@ -182,6 +192,9 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   const images = useInvestigationStore(
     (s) => s.getActiveSession().images ?? EMPTY_IMAGES
   );
+  const pdfs = useInvestigationStore(
+    (s) => s.getActiveSession().pdfs ?? EMPTY_PDFS
+  );
   const symlinks = useInvestigationStore(
     (s) => s.getActiveSession().symlinks ?? EMPTY_SYMLINKS
   );
@@ -194,6 +207,17 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   const createImageNode = useInvestigationStore((s) => s.createImageNode);
   const updateImageNode = useInvestigationStore((s) => s.updateImageNode);
   const deleteImageNode = useInvestigationStore((s) => s.deleteImageNode);
+  const createPdfNode = useInvestigationStore((s) => s.createPdfNode);
+  const updatePdfNode = useInvestigationStore((s) => s.updatePdfNode);
+  const deletePdfNode = useInvestigationStore((s) => s.deletePdfNode);
+  const addPdfHighlight = useInvestigationStore((s) => s.addPdfHighlight);
+  const removePdfHighlight = useInvestigationStore((s) => s.removePdfHighlight);
+  const extractPdfQuoteToNote = useInvestigationStore(
+    (s) => s.extractPdfQuoteToNote
+  );
+  const spawnImageFromPdf = useInvestigationStore((s) => s.spawnImageFromPdf);
+  const pdfInputRef = useRef<HTMLInputElement>(null);
+  const pendingPdfPosRef = useRef<{ x: number; y: number } | null>(null);
   const cloneSource = useInvestigationStore((s) => s.cloneSource);
   const createSymlinkNode = useInvestigationStore((s) => s.createSymlinkNode);
   const deleteSymlinkNode = useInvestigationStore((s) => s.deleteSymlinkNode);
@@ -470,6 +494,8 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         setSelectedItem({ type: "source", id: sym.targetId });
       } else if (sym.targetKind === "image") {
         setSelectedItem({ type: "image", id: sym.targetId });
+      } else if (sym.targetKind === "pdf") {
+        setSelectedItem({ type: "pdf", id: sym.targetId });
       } else if (sym.targetKind === "archive") {
         setSelectedItem({ type: "archive", id: sym.targetId });
       } else {
@@ -477,6 +503,50 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       }
     },
     [handleJumpToSymlinkTarget, setSelectedItem]
+  );
+
+  const handleOpenPdfInspector = useCallback(
+    (pdfId: string) => {
+      setSelectedItem({ type: "pdf", id: pdfId });
+      setRightPanelOpen(true);
+    },
+    [setSelectedItem, setRightPanelOpen]
+  );
+
+  const handleDeletePdf = useCallback(
+    (pdfId: string) => {
+      deletePdfNode(pdfId);
+      toast.info("Deleted PDF");
+    },
+    [deletePdfNode]
+  );
+
+  const handleExtractPdfQuote = useCallback(
+    (pdfId: string, page: number, text: string) => {
+      const created = extractPdfQuoteToNote(pdfId, page, text);
+      if (created) {
+        setRightPanelOpen(true);
+        focusNodeInViewport(created.id);
+        toast.success(`Extracted quote from p.${page} to note`);
+      }
+    },
+    [extractPdfQuoteToNote, focusNodeInViewport, setRightPanelOpen]
+  );
+
+  const handleExtractImageFromPdf = useCallback(
+    (
+      pdfId: string,
+      page: number,
+      title: string,
+      src: string,
+      dims?: { naturalWidth?: number; naturalHeight?: number }
+    ) => {
+      const created = spawnImageFromPdf(pdfId, page, title, src, dims);
+      if (created) {
+        focusNodeInViewport(created.id);
+      }
+    },
+    [spawnImageFromPdf, focusNodeInViewport]
   );
 
   const handleDeleteSymlink = useCallback(
@@ -501,7 +571,9 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
                 ? (s.flashcards || []).find((f) => f.id === nodeId)?.title
                 : kind === "image"
                   ? (s.images || []).find((i) => i.id === nodeId)?.title
-                  : (s.archives || []).find((a) => a.id === nodeId)?.title;
+                  : kind === "pdf"
+                    ? (s.pdfs || []).find((p) => p.id === nodeId)?.title
+                    : (s.archives || []).find((a) => a.id === nodeId)?.title;
       setSymlinkPickerTarget({
         kind,
         nodeId,
@@ -853,6 +925,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         goals,
         flashcards,
         images,
+        pdfs,
         symlinks,
         archives,
       } as Parameters<typeof getVisibleCardIdSet>[0],
@@ -1100,7 +1173,49 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       });
     }
 
-    // 5C. Universal Symlink Cards
+    // 5C. Interactive PDF Document Nodes
+    for (const pdf of pdfs || []) {
+      if (!visibleIds.has(pdf.id)) continue;
+      const l = layouts[pdf.id] || {
+        x: 200,
+        y: 140,
+        width: 460,
+        height: 580,
+        color: "white" as const,
+      };
+      const validParent =
+        l.groupId && groupIds.has(l.groupId) ? l.groupId : undefined;
+      out.push({
+        id: pdf.id,
+        type: "pdfCard",
+        parentId: validParent,
+        position: { x: l.x, y: l.y },
+        selected: selectedIds.has(pdf.id),
+        style: {
+          width: l.width,
+          height: l.collapsed ? 48 : l.height,
+          zIndex: selectedIds.has(pdf.id) ? 20 : 10,
+        },
+        data: {
+          pdf,
+          color: l.color,
+          collapsed: l.collapsed,
+          isConnectSource: connectFromCardId === pdf.id,
+          vaultPath: activeVaultPath,
+          onUpdatePdf: updatePdfNode,
+          onAddHighlight: addPdfHighlight,
+          onRemoveHighlight: removePdfHighlight,
+          onExtractQuote: handleExtractPdfQuote,
+          onExtractImage: handleExtractImageFromPdf,
+          onOpenInspector: handleOpenPdfInspector,
+          onCycleColor: cycleCardColor,
+          onToggleCollapse: handleToggleCollapse,
+          onDelete: handleDeletePdf,
+        } as PdfNodeData,
+      });
+    }
+
+    // 5D. Universal Symlink Cards
     for (const sym of symlinks || []) {
       if (!visibleIds.has(sym.id)) continue;
       const l = layouts[sym.id] || {
@@ -1200,10 +1315,18 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     goals,
     flashcards,
     images,
+    pdfs,
     symlinks,
     archives,
     activeArchiveId,
     activeVaultPath,
+    updatePdfNode,
+    addPdfHighlight,
+    removePdfHighlight,
+    handleExtractPdfQuote,
+    handleExtractImageFromPdf,
+    handleOpenPdfInspector,
+    handleDeletePdf,
     handleJumpToSymlinkTarget,
     handleOpenSymlinkTarget,
     handleDeleteSymlink,
@@ -1616,6 +1739,13 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
           y: e.clientY,
           nodeId: node.id,
         });
+      } else if (node.type === "pdfCard") {
+        setContextMenu({
+          kind: "pdf",
+          x: e.clientX,
+          y: e.clientY,
+          nodeId: node.id,
+        });
       } else if (node.type === "symlinkCard") {
         setContextMenu({
           kind: "symlink",
@@ -1678,6 +1808,10 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         pendingImagePosRef.current = pos;
         imageInputRef.current?.click();
       },
+      onAddPdfAt: (pos) => {
+        const created = createPdfNode({ x: pos.x, y: pos.y });
+        toast.success(`Created PDF node "${created.title}" — drop or upload a PDF`);
+      },
       onCreateGroupAt: (pos) => {
         const grp = createGroupFromSelection([], undefined, pos);
         toast.success(`Created section "${grp.title}"`);
@@ -1719,11 +1853,20 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       canRedo: historyFutureLen > 0,
       undoLabel: lastUndoLabel,
 
-      onOpenInspector: (kind, id) =>
+      onOpenInspector: (kind, id) => {
         setSelectedItem({
-          type: kind === "browser" ? "source" : kind === "image" ? "image" : "note",
+          type:
+            kind === "browser"
+              ? "source"
+              : kind === "image"
+                ? "image"
+                : kind === "pdf"
+                  ? "pdf"
+                  : "note",
           id,
-        }),
+        });
+        setRightPanelOpen(true);
+      },
       onToggleBrowserNotePanel: (sourceId) =>
         handleToggleSourceNotePanel(sourceId),
       onHighlightSelection: (sourceId) => {
@@ -1834,6 +1977,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         else if (kind === "note") deleteFieldNote(id);
         else if (kind === "flashcard") deleteFlashcardDeck(id);
         else if (kind === "image") deleteImageNode(id);
+        else if (kind === "pdf") deletePdfNode(id);
         else if (kind === "symlink") {
           deleteSymlinkNode(id);
           toast.info("Removed symlink (original preserved)");
@@ -1977,6 +2121,9 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       deleteGoalNode,
       deleteFlashcardDeck,
       deleteImageNode,
+      createPdfNode,
+      deletePdfNode,
+      setRightPanelOpen,
       handleAddFlashcardCard,
       deleteCanvasItems,
       fitGroupToMembers,
@@ -2026,6 +2173,46 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     [activeVaultPath, createImageNode, getViewportCenterPos]
   );
 
+  const addPdfFilesToCanvas = useCallback(
+    async (files: File[], explicitPos?: { x: number; y: number } | null) => {
+      if (files.length === 0) return;
+      let offset = 0;
+      for (const file of files) {
+        const toastId = toast.loading(`Loading PDF "${file.name}"...`);
+        try {
+          const saved = await ingestPdfFileToVault(file, activeVaultPath);
+          const basePos = explicitPos || getViewportCenterPos(460, 580);
+          const created = createPdfNode({
+            title: saved.title,
+            src: saved.src,
+            fileName: saved.fileName,
+            pageCount: saved.pageCount,
+            extractedText: saved.extractedText,
+            x: basePos.x + offset * 40,
+            y: basePos.y + offset * 40,
+          });
+          focusNodeInViewport(created.id);
+          toast.success(`Added PDF "${created.title}" (${created.pageCount} pages)`, {
+            id: toastId,
+          });
+          offset++;
+        } catch (err) {
+          toast.error((err as Error).message || `Could not add PDF "${file.name}"`, {
+            id: toastId,
+          });
+        }
+      }
+    },
+    [activeVaultPath, createPdfNode, focusNodeInViewport, getViewportCenterPos]
+  );
+
+  const spawnPdfAtCenter = useCallback(() => {
+    const pos = getViewportCenterPos(460, 580);
+    const created = createPdfNode({ x: pos.x, y: pos.y });
+    focusNodeInViewport(created.id);
+    toast.success(`Added PDF node "${created.title}" — drop or upload a PDF`);
+  }, [createPdfNode, focusNodeInViewport, getViewportCenterPos]);
+
   const spawnNoteAtCenter = useCallback(() => {
     const pos = getViewportCenterPos(310, 260);
     const note = createFieldNote(undefined, undefined, {
@@ -2061,6 +2248,10 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       pendingImagePosRef.current = null;
       imageInputRef.current?.click();
     };
+    const onAddPdfEvent = () => {
+      pendingPdfPosRef.current = null;
+      pdfInputRef.current?.click();
+    };
     const onFitEvent = () => {
       void rf.fitView(FIT_BOARD_OPTIONS);
     };
@@ -2074,12 +2265,14 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       void addImageFilesToCanvas(files, null);
     };
     window.addEventListener("superlearn:add-image", onAddImageEvent);
+    window.addEventListener("superlearn:add-pdf", onAddPdfEvent);
     window.addEventListener("superlearn:fit-canvas", onFitEvent);
     window.addEventListener("superlearn:new-goal", onNewGoalEvent);
     window.addEventListener("superlearn:new-flashcard", onNewFlashcardEvent);
     window.addEventListener("paste", onPaste);
     return () => {
       window.removeEventListener("superlearn:add-image", onAddImageEvent);
+      window.removeEventListener("superlearn:add-pdf", onAddPdfEvent);
       window.removeEventListener("superlearn:fit-canvas", onFitEvent);
       window.removeEventListener("superlearn:new-goal", onNewGoalEvent);
       window.removeEventListener("superlearn:new-flashcard", onNewFlashcardEvent);
@@ -2312,6 +2505,9 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         } else if ((images || []).some((img) => img.id === id)) {
           e.preventDefault();
           handleOpenImageInspector(id);
+        } else if ((pdfs || []).some((p) => p.id === id)) {
+          e.preventDefault();
+          handleOpenPdfInspector(id);
         } else if ((symlinks || []).some((sy) => sy.id === id)) {
           e.preventDefault();
           handleJumpToSymlinkTarget(id);
@@ -2355,6 +2551,9 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
           } else if ((images || []).some((img) => img.id === id)) {
             deleteImageNode(id);
             toast.info("Deleted image");
+          } else if ((pdfs || []).some((p) => p.id === id)) {
+            deletePdfNode(id);
+            toast.info("Deleted PDF");
           } else if ((symlinks || []).some((sy) => sy.id === id)) {
             deleteSymlinkNode(id);
             toast.info("Removed symlink (original preserved)");
@@ -2399,10 +2598,18 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     goals,
     flashcards,
     images,
+    pdfs,
     symlinks,
     archives,
     activeArchiveId,
     activeVaultPath,
+    updatePdfNode,
+    addPdfHighlight,
+    removePdfHighlight,
+    handleExtractPdfQuote,
+    handleExtractImageFromPdf,
+    handleOpenPdfInspector,
+    handleDeletePdf,
     handleJumpToSymlinkTarget,
     handleOpenSymlinkTarget,
     handleDeleteSymlink,
@@ -2517,6 +2724,8 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       Icon: Layers, run: spawnFlashcardAtCenter },
     { id: "image", label: "Add image (or paste ⌘V)", Icon: ImagePlus,
       run: () => { pendingImagePosRef.current = null; imageInputRef.current?.click(); } },
+    { id: "pdf", label: "Add PDF node (or drag a .pdf onto canvas)", Icon: FileUp,
+      run: spawnPdfAtCenter },
     { id: "group", label: `Group selected cards (${hotkeys.groupCards.toUpperCase()})`, Icon: FolderPlus, run: groupCards },
     { id: "archive", label: `Collapse selection into Archive (⇧${hotkeys.groupCards.toUpperCase()})`,
       Icon: Archive, run: () => handleCollapseIntoArchive(selectedCanvasIds) },
@@ -2536,14 +2745,23 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         }
       }}
       onDrop={(e) => {
-        const files = extractImageFilesFromDataTransfer(e.dataTransfer);
-        if (files.length === 0) return;
+        const pdfFiles = extractPdfFilesFromDataTransfer(e.dataTransfer);
+        const imageFiles = extractImageFilesFromDataTransfer(e.dataTransfer);
+        if (pdfFiles.length === 0 && imageFiles.length === 0) return;
         e.preventDefault();
         const pos = rf.screenToFlowPosition({ x: e.clientX, y: e.clientY });
-        void addImageFilesToCanvas(files, {
-          x: Math.round(pos.x - 160),
-          y: Math.round(pos.y - 120),
-        });
+        if (pdfFiles.length > 0) {
+          void addPdfFilesToCanvas(pdfFiles, {
+            x: Math.round(pos.x - 220),
+            y: Math.round(pos.y - 260),
+          });
+        }
+        if (imageFiles.length > 0) {
+          void addImageFilesToCanvas(imageFiles, {
+            x: Math.round(pos.x - 160),
+            y: Math.round(pos.y - 120),
+          });
+        }
       }}
       className={cn(
         "relative h-full w-full bg-[#f6f6f7]",
@@ -2564,6 +2782,20 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
           pendingImagePosRef.current = null;
           void addImageFilesToCanvas(files, pos);
           if (imageInputRef.current) imageInputRef.current.value = "";
+        }}
+      />
+      <input
+        ref={pdfInputRef}
+        type="file"
+        accept="application/pdf,.pdf"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const files = e.target.files ? Array.from(e.target.files) : [];
+          const pos = pendingPdfPosRef.current;
+          pendingPdfPosRef.current = null;
+          void addPdfFilesToCanvas(files, pos);
+          if (pdfInputRef.current) pdfInputRef.current.value = "";
         }}
       />
       {/* Top-Left Collapsible Folder Subgoals HUD (with optional answers) */}
@@ -3244,6 +3476,7 @@ function seedCardBounds(node: Node): Node {
     node.type !== "noteCard" &&
     node.type !== "flashcardCard" &&
     node.type !== "imageCard" &&
+    node.type !== "pdfCard" &&
     node.type !== "symlinkCard"
   ) {
     return node;

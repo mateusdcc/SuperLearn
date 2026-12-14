@@ -201,12 +201,47 @@ export interface CanvasImageModel {
   createdAt: string;
 }
 
+export interface PdfHighlightRect {
+  /** Normalized 0..1 coordinates relative to the page viewport */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface PdfHighlight {
+  id: string;
+  page: number; // 1-based page number
+  text: string;
+  color: HighlightColor;
+  rects: PdfHighlightRect[];
+  note?: string;
+  createdAt: string;
+}
+
+export interface PdfNodeModel {
+  id: string;
+  title: string;
+  /** Relative vault path ("assets/doc-xxx.pdf"), "idb-pdf://..." in browser mode, or "" when awaiting upload */
+  src: string;
+  fileName: string;
+  pageCount: number;
+  currentPage: number;
+  zoom: number; // 0.6 - 2.2
+  highlights: PdfHighlight[];
+  userNote?: string;
+  /** Sampled text from initial pages for search & AI context */
+  extractedText?: string;
+  createdAt: string;
+}
+
 export type SymlinkTargetKind =
   | "note"
   | "source"
   | "goal"
   | "flashcard"
   | "image"
+  | "pdf"
   | "archive";
 
 export interface SymlinkNodeModel {
@@ -349,6 +384,7 @@ export interface CaseDefinition {
   starterGoals?: GoalNodeModel[];
   starterFlashcards?: FlashcardDeckNodeModel[];
   starterImages?: CanvasImageModel[];
+  starterPdfs?: PdfNodeModel[];
   starterSymlinks?: SymlinkNodeModel[];
   starterEdges: EvidenceEdge[];
   starterGroups?: CanvasGroup[];
@@ -365,6 +401,7 @@ export interface CaseSessionState {
   goals: GoalNodeModel[];
   flashcards: FlashcardDeckNodeModel[];
   images: CanvasImageModel[];
+  pdfs: PdfNodeModel[];
   symlinks: SymlinkNodeModel[];
   archives: ArchiveNodeModel[];
   edges: EvidenceEdge[];

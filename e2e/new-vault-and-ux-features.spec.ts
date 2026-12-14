@@ -525,4 +525,137 @@ test.describe("Vault, Panels, Images, Sidebar UX & Tab Caching", () => {
 
     expect(errors).toEqual([]);
   });
+
+  test("PDF node supports upload, rendering, persistent highlighting, right-click image extraction, and full inspector reader", async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    await page.goto("/");
+
+    // Build a valid minimal 1-page PDF 1.4 with selectable text
+    function buildMinimalPdf(lineText: string): Buffer {
+      const escaped = lineText
+        .replace(/\\/g, "\\\\")
+        .replace(/\(/g, "\\(")
+        .replace(/\)/g, "\\)");
+      const stream = `BT\n/F1 18 Tf\n48 700 Td\n(${escaped}) Tj\nET\n`;
+      const objects = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+        "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        `5 0 obj\n<< /Length ${Buffer.byteLength(stream, "utf8")} >>\nstream\n${stream}endstream\nendobj\n`,
+      ];
+      let body = "%PDF-1.4\n";
+      const offsets: number[] = [0];
+      for (const obj of objects) {
+        offsets.push(Buffer.byteLength(body, "utf8"));
+        body += obj;
+      }
+      const xrefOffset = Buffer.byteLength(body, "utf8");
+      body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+      for (let i = 1; i <= objects.length; i++) {
+        body += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+      }
+      body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+      return Buffer.from(body, "utf8");
+    }
+
+    const pdfBuffer = buildMinimalPdf("Bipolar circadian rhythm study");
+
+    // 1. Spawn an empty PDF node from the floating canvas toolbar
+    await page.getByRole("button", { name: /Add PDF node/i }).click();
+    const pdfNode = page.locator(".react-flow__node-pdfCard").first();
+    await expect(pdfNode).toBeVisible();
+    await expect(pdfNode.getByTestId("pdf-upload-dropzone")).toBeVisible();
+
+    // 2. Upload the PDF directly into the PDF node
+    const fileInput = pdfNode.locator('input[type="file"]');
+    await fileInput.setInputFiles({
+      name: "circadian-study.pdf",
+      mimeType: "application/pdf",
+      buffer: pdfBuffer,
+    });
+
+    // Wait for PDF.js to render the page surface & selectable text layer
+    const pageSurface = pdfNode.getByTestId("pdf-page-surface");
+    await expect(pageSurface).toBeVisible({ timeout: 15000 });
+    const textLayer = pdfNode.getByTestId("pdf-text-layer");
+    await expect(textLayer).toContainText("Bipolar circadian rhythm study", {
+      timeout: 15000,
+    });
+
+    // 3. Select text inside the PDF text layer and create a persistent Yellow highlight
+    const textSpan = textLayer.locator("span").first();
+    await expect(textSpan).toBeVisible();
+    await textSpan.evaluate((el) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+
+    const selectionBar = pdfNode.getByTestId("pdf-selection-toolbar");
+    await expect(selectionBar).toBeVisible({ timeout: 5000 });
+    await selectionBar
+      .getByRole("button", { name: "Highlight PDF Yellow" })
+      .click();
+
+    await expect(pdfNode.locator("[data-pdf-highlight]").first()).toBeVisible();
+
+    // 4. Right-click the PDF page surface and extract the page as an Image node
+    const initialImages = await page
+      .locator(".react-flow__node-imageCard")
+      .count();
+    await pageSurface.click({ button: "right" });
+    const pdfMenu = page.getByRole("menu", { name: "PDF page context menu" });
+    await expect(pdfMenu).toBeVisible();
+    await pdfMenu
+      .getByRole("menuitem", { name: /Capture full page 1 as image/i })
+      .click();
+
+    await expect(page.locator(".react-flow__node-imageCard")).toHaveCount(
+      initialImages + 1,
+      { timeout: 10000 }
+    );
+
+    // 5. Open the PDF in the Right Inspector and verify the highlight & full PDF reader appear
+    await pdfNode.getByRole("button", { name: "Open PDF in inspector" }).click();
+    const pdfInspector = page.getByTestId("pdf-right-inspector");
+    await expect(pdfInspector).toBeVisible();
+    await expect(pdfInspector).toContainText("Bipolar circadian rhythm study");
+    await expect(pdfInspector.getByTestId("pdf-page-surface")).toBeVisible({
+      timeout: 15000,
+    });
+
+    // 6. Drag-and-drop a .pdf file directly onto the canvas pane
+    const pdfBase64 = pdfBuffer.toString("base64");
+    await page.locator(".react-flow").evaluate((el, b64) => {
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const file = new File([bytes], "dropped-paper.pdf", {
+        type: "application/pdf",
+      });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      el.dispatchEvent(
+        new DragEvent("drop", {
+          bubbles: true,
+          cancelable: true,
+          clientX: 480,
+          clientY: 320,
+          dataTransfer: dt,
+        })
+      );
+    }, pdfBase64);
+
+    await expect(page.locator(".react-flow__node-pdfCard")).toHaveCount(2, {
+      timeout: 15000,
+    });
+
+    expect(errors).toEqual([]);
+  });
 });

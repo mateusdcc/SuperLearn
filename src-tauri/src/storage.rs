@@ -724,6 +724,7 @@ pub fn sync_vault_to_disk(
                 "goals": session.get("goals").unwrap_or(&json!([])),
                 "flashcards": session.get("flashcards").unwrap_or(&json!([])),
                 "images": session.get("images").unwrap_or(&json!([])),
+                "pdfs": session.get("pdfs").unwrap_or(&json!([])),
                 "symlinks": session.get("symlinks").unwrap_or(&json!([])),
                 "cardLayouts": session.get("cardLayouts").unwrap_or(&json!({})),
                 "lastUpdated": session.get("lastUpdated").unwrap_or(&Value::Null),
@@ -919,7 +920,7 @@ pub fn save_vault_image(
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_lowercase())
-        .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp"))
+        .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "pdf"))
         .unwrap_or_else(|| "png".to_string());
 
     let stem = Path::new(&filename)
@@ -974,6 +975,7 @@ pub fn read_vault_asset_bytes(vault_path: &Path, rel_path: &str) -> Result<(Vec<
         Some("webp") => "image/webp",
         Some("svg") => "image/svg+xml",
         Some("bmp") => "image/bmp",
+        Some("pdf") => "application/pdf",
         Some("json") => "application/json",
         Some("md") => "text/markdown; charset=utf-8",
         _ => "application/octet-stream",

@@ -19,6 +19,7 @@ export const CANVAS_BUTTONS = [
   ["goal", "New goal"],
   ["deck", "New flashcard stack"],
   ["image", "Add image"],
+  ["pdf", "New PDF node"],
   ["group", "Group cards"],
   ["archive", "Collapse into folder"],
   ["organize", "Organize canvas with AI"],
