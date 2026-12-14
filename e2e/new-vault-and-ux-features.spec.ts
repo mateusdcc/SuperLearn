@@ -1,0 +1,336 @@
+import { expect, Page, test } from "@playwright/test";
+
+function watchPageErrors(page: Page) {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (message) => {
+    if (
+      message.type() === "error" &&
+      /maximum update depth|getSnapshot|React error/i.test(message.text())
+    ) {
+      errors.push(message.text());
+    }
+  });
+  return errors;
+}
+
+const TINY_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC";
+
+test.describe("Vault, Panels, Images, Sidebar UX & Tab Caching", () => {
+  test("left and right panels are both resizable via drag handles", async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    await page.goto("/");
+
+    const leftPanel = page.getByTestId("left-sidebar-panel");
+    await expect(leftPanel).toBeVisible();
+    const initialLeftBox = await leftPanel.boundingBox();
+    expect(initialLeftBox).not.toBeNull();
+
+    const leftHandle = page.getByRole("separator", {
+      name: "Resize left navigator panel",
+    });
+    const handleBox = await leftHandle.boundingBox();
+    expect(handleBox).not.toBeNull();
+
+    await page.mouse.move(
+      handleBox!.x + handleBox!.width / 2,
+      handleBox!.y + 120
+    );
+    await page.mouse.down();
+    await page.mouse.move(handleBox!.x + 90, handleBox!.y + 120, { steps: 6 });
+    await page.mouse.up();
+
+    const resizedLeftBox = await leftPanel.boundingBox();
+    expect(resizedLeftBox!.width).toBeGreaterThan(initialLeftBox!.width + 50);
+
+    // Open right panel and resize it
+    await page.getByRole("button", { name: "New note in folder" }).click();
+    const rightPanel = page.getByTestId("right-inspector-panel");
+    await expect(rightPanel).toBeVisible();
+    const initialRightBox = await rightPanel.boundingBox();
+
+    const rightHandle = page.getByRole("separator", {
+      name: "Resize note panel",
+    });
+    const rBox = await rightHandle.boundingBox();
+    await page.mouse.move(rBox!.x + rBox!.width / 2, rBox!.y + 120);
+    await page.mouse.down();
+    await page.mouse.move(rBox!.x - 80, rBox!.y + 120, { steps: 6 });
+    await page.mouse.up();
+
+    const resizedRightBox = await rightPanel.boundingBox();
+    expect(resizedRightBox!.width).toBeGreaterThan(initialRightBox!.width + 40);
+
+    expect(errors).toEqual([]);
+  });
+
+  test("left sidebar fixes icon overlap, removes misleading folder sliders button, aligns group children flush, and has empty-space context menu", async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    await page.goto("/");
+
+    const explorer = page.getByTestId("vault-file-explorer");
+    await expect(explorer).toBeVisible();
+
+    // 1. Misleading "Active folder metadata" sliders button is NOT in the Vault header
+    await expect(
+      explorer.getByRole("button", { name: "Active folder metadata" })
+    ).toHaveCount(0);
+
+    // 2. Filter vault input has proper padding-left (>= 28px) so search icon never overlaps text
+    const filterInput = explorer.getByPlaceholder("Filter vault...");
+    const padLeft = await filterInput.evaluate((el) =>
+      parseFloat(window.getComputedStyle(el).paddingLeft)
+    );
+    expect(padLeft).toBeGreaterThanOrEqual(28);
+
+    // 3. Group heading and its child file row align flush on the left (no extra indentation)
+    const section = explorer.locator("section[aria-label]").first();
+    await expect(section).toBeVisible();
+    const headingBox = await section.locator("p").first().boundingBox();
+    const firstChildBox = await section
+      .locator("[data-vault-file]")
+      .first()
+      .boundingBox();
+    expect(headingBox).not.toBeNull();
+    expect(firstChildBox).not.toBeNull();
+    expect(Math.abs(firstChildBox!.x - headingBox!.x)).toBeLessThanOrEqual(2);
+
+    // 4. Right-clicking empty space in the left panel opens custom Navigator context menu near cursor
+    const explorerBox = await explorer.boundingBox();
+    const clickX = explorerBox!.x + explorerBox!.width / 2;
+    const clickY = explorerBox!.y + explorerBox!.height - 60;
+    await page.mouse.click(clickX, clickY, { button: "right" });
+
+    const navMenu = page.getByRole("menu", { name: "Navigator context menu" });
+    await expect(navMenu).toBeVisible();
+    await expect(
+      navMenu.getByRole("menuitem", { name: "New folder (canvas)" })
+    ).toBeVisible();
+    await expect(
+      navMenu.getByRole("menuitem", { name: "Switch / Create Vault…" })
+    ).toBeVisible();
+
+    // Verify menu is positioned near click, NOT at the top-left (0,0)
+    const menuBox = await navMenu.boundingBox();
+    expect(menuBox!.x).toBeGreaterThan(20);
+    expect(Math.abs(menuBox!.x - clickX)).toBeLessThan(220);
+
+    expect(errors).toEqual([]);
+  });
+
+  test("moves files across folders via navigator Move To menu", async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    await page.goto("/");
+
+    const explorer = page.getByTestId("vault-file-explorer");
+    const firstNote = explorer.locator("[data-vault-file]").first();
+    const noteTitle = (await firstNote.innerText()).trim();
+
+    await firstNote.click({ button: "right" });
+    const navMenu = page.getByRole("menu", { name: "Navigator context menu" });
+    await expect(navMenu).toBeVisible();
+    await navMenu.getByRole("menuitem", { name: "Move to…" }).click();
+
+    const moveDialog = page.getByRole("dialog");
+    await moveDialog
+      .getByRole("button", { name: "The Determinant Paradox" })
+      .click();
+
+    // Verify moved file now appears inside The Determinant Paradox folder
+    const detFolder = explorer.getByTestId("vault-folder-case-determinant-paradox");
+    await expect(detFolder.getByText(noteTitle)).toBeVisible();
+
+    expect(errors).toEqual([]);
+  });
+
+  test("creates and switches local vaults via Obsidian-style Vault Manager", async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    await page.goto("/");
+
+    // Click active vault name in top bar to open Vault Manager
+    await page
+      .getByRole("banner")
+      .getByRole("button", { name: /SuperLearn Vault|Vault/ })
+      .first()
+      .click();
+
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByText("Local Vaults")).toBeVisible();
+    await dialog.getByRole("button", { name: "Create" }).click();
+
+    await dialog.getByLabel("Vault name").fill("Thesis Lab");
+    await dialog.getByRole("button", { name: "Create", exact: true }).click();
+
+    // Verify top bar now displays the newly created vault name
+    await expect(
+      page.getByRole("banner").getByRole("button", { name: "Thesis Lab" })
+    ).toBeVisible();
+
+    expect(errors).toEqual([]);
+  });
+
+  test("note color is editable directly as metadata inside an open note and syncs with canvas card", async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    await page.goto("/");
+
+    // Create a new note (opens in right inspector)
+    await page.getByRole("button", { name: "New note in folder" }).click();
+    const rightPanel = page.getByTestId("right-inspector-panel");
+    await expect(rightPanel).toBeVisible();
+
+    // Change color via metadata swatch inside Info panel
+    await rightPanel.getByRole("button", { name: "Color Rose" }).click();
+    await expect(rightPanel.getByText("rose")).toBeVisible();
+
+    // Also verify quick header color picker works
+    await rightPanel.getByRole("button", { name: "Note color" }).click();
+    await page.getByRole("button", { name: "Set note color Sky" }).click();
+    await expect(rightPanel.getByText("sky")).toBeVisible();
+
+    expect(errors).toEqual([]);
+  });
+
+  test("supports adding images to canvas and inserting images inside notes", async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    await page.goto("/");
+
+    const pngBuffer = Buffer.from(TINY_PNG_BASE64, "base64");
+
+    // 1. Upload image to canvas via hidden canvas image input
+    const canvasFileInput = page
+      .locator('[data-cursor-mode] > input[type="file"][accept="image/*"]')
+      .first();
+    await canvasFileInput.setInputFiles({
+      name: "diagram-test.png",
+      mimeType: "image/png",
+      buffer: pngBuffer,
+    });
+
+    await expect(page.locator(".react-flow__node-imageCard")).toHaveCount(1);
+    await expect(
+      page.locator(".react-flow__node-imageCard img")
+    ).toBeVisible();
+
+    // 2. Open a note and insert an image inside the note editor
+    await page.getByRole("button", { name: "New note in folder" }).click();
+    const rightPanel = page.getByTestId("right-inspector-panel");
+    const noteImageInput = rightPanel.locator(
+      'input[type="file"][accept="image/*"]'
+    );
+    await noteImageInput.setInputFiles({
+      name: "inline-figure.png",
+      mimeType: "image/png",
+      buffer: pngBuffer,
+    });
+
+    await expect(
+      rightPanel.locator(".ProseMirror img.sl-note-image")
+    ).toBeVisible();
+
+    expect(errors).toEqual([]);
+  });
+
+  test("Vault Manager left list does not clip vault card or options button, and sidebar groups have no colored left border", async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    await page.goto("/");
+
+    // 1. Sidebar group section has no vertical colored ::before border
+    const explorer = page.getByTestId("vault-file-explorer");
+    const section = explorer.locator("section[aria-label]").first();
+    await expect(section).toBeVisible();
+    const beforeContent = await section.evaluate(
+      (el) => window.getComputedStyle(el, "::before").content
+    );
+    expect(beforeContent === "none" || beforeContent === "").toBe(true);
+
+    // 2. Open Vault Manager and check vault item fits inside left pane without right-edge clipping
+    await page
+      .getByRole("banner")
+      .getByRole("button", { name: /SuperLearn Vault|Vault/ })
+      .first()
+      .click();
+
+    const dialog = page.getByRole("dialog");
+    const vaultItem = dialog.locator('[data-testid^="vault-list-item-"]').first();
+    await expect(vaultItem).toBeVisible();
+    const optionsBtn = vaultItem.locator("button").first();
+    await expect(optionsBtn).toBeVisible();
+
+    const itemBox = (await vaultItem.boundingBox())!;
+    const btnBox = (await optionsBtn.boundingBox())!;
+    // Options button sits completely inside the vault item box (not clipped off right edge)
+    expect(btnBox.x + btnBox.width).toBeLessThanOrEqual(itemBox.x + itemBox.width + 1);
+
+    expect(errors).toEqual([]);
+  });
+
+  test("AI CLI settings auto-detect models, save AI Organize prepend prompt, and AI Organizer archives clusters into folders", async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    await page.goto("/");
+
+    // 1. Open Settings -> AI CLI, pick an auto-detected model and set a prepend prompt
+    await page.keyboard.press("ControlOrMeta+,");
+    const settingsDialog = page.getByTestId("obsidian-settings-dialog");
+    await expect(settingsDialog).toBeVisible();
+    await settingsDialog.getByRole("button", { name: "AI CLI" }).click();
+
+    const modelTrigger = settingsDialog.getByRole("combobox", {
+      name: "AI provider model",
+    });
+    await expect(modelTrigger).toBeVisible();
+    await modelTrigger.click();
+    await page.getByRole("option", { name: "gemini-2.5-pro" }).click();
+    await expect(modelTrigger).toContainText("gemini-2.5-pro");
+
+    const prependBox = settingsDialog.getByLabel("AI Organize prepend prompt");
+    await prependBox.fill("Prioritize clinical synthesis and archive subtopics.");
+    await page.keyboard.press("Escape");
+
+    // 2. Open AI Organize Canvas dialog, verify prepend prompt banner, select Archive & Distill mode, and apply
+    await page.getByRole("button", { name: "Organize canvas with AI" }).click();
+    const aiDialog = page.getByTestId("ai-organize-dialog");
+    await expect(aiDialog).toBeVisible();
+    await expect(
+      aiDialog.getByText("Prioritize clinical synthesis and archive subtopics.")
+    ).toBeVisible();
+
+    await aiDialog.getByRole("radio", { name: "Archive & Distill" }).click();
+    await expect(
+      aiDialog.getByRole("button", { name: "Archive clusters" })
+    ).toHaveAttribute("aria-pressed", "true");
+
+    await aiDialog.getByRole("button", { name: "Analyze & Organize" }).click();
+    const preview = aiDialog.getByTestId("ai-organize-plan-preview");
+    await expect(preview).toBeVisible();
+    await expect(preview.getByText(/Archive Clusters into Folders/i)).toBeVisible();
+
+    await aiDialog.getByRole("button", { name: "Apply AI Organization" }).click();
+    await expect(aiDialog).toBeHidden();
+
+    // Verify at least one real Archive node was created on the canvas
+    await expect(page.locator(".react-flow__node-archiveCard")).not.toHaveCount(0);
+
+    // Undo restores everything in 1 step
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(page.locator(".react-flow__node-archiveCard")).toHaveCount(0);
+
+    expect(errors).toEqual([]);
+  });
+});

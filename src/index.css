@@ -1,0 +1,250 @@
+@import "katex/dist/katex.min.css";
+@import "highlight.js/styles/github.css";
+@import "@xyflow/react/dist/style.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  /* Clean shadcn/ui Zinc Light Theme (Heptabase-inspired airy research surface) */
+  :root {
+    --background: 0 0% 100%;
+    --foreground: 240 10% 9%;
+    --card: 0 0% 100%;
+    --card-foreground: 240 10% 9%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 240 10% 9%;
+    --primary: 240 6% 10%;
+    --primary-foreground: 0 0% 98%;
+    --secondary: 240 5% 96%;
+    --secondary-foreground: 240 6% 18%;
+    --muted: 240 5% 96%;
+    --muted-foreground: 240 4% 46%;
+    --accent: 240 5% 94%;
+    --accent-foreground: 240 6% 10%;
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 240 6% 90%;
+    --input: 240 6% 90%;
+    --ring: 240 6% 18%;
+    --radius: 0.5rem;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: hsl(var(--background));
+    color: hsl(var(--foreground));
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+}
+
+/* Whisper-quiet scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(113, 113, 122, 0.22);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(113, 113, 122, 0.4);
+}
+
+/* Clean Heptabase-style TipTap document editor */
+.tiptap-editor .ProseMirror {
+  outline: none;
+  min-height: 220px;
+  line-height: inherit;
+  color: #18181b;
+  font-size: inherit;
+}
+
+.tiptap-editor .ProseMirror p {
+  margin: 0.45rem 0;
+}
+
+.tiptap-editor .ProseMirror p.is-editor-empty:first-child::before {
+  color: #a1a1aa;
+  content: attr(data-placeholder);
+  float: left;
+  height: 0;
+  pointer-events: none;
+}
+
+.tiptap-editor .ProseMirror h1 {
+  font-size: 1.45rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin-top: 0.9rem;
+  margin-bottom: 0.45rem;
+  color: #09090b;
+}
+
+.tiptap-editor .ProseMirror h2 {
+  font-size: 1.12rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  margin-top: 1.1rem;
+  margin-bottom: 0.4rem;
+  color: #18181b;
+}
+
+.tiptap-editor .ProseMirror ul {
+  list-style-type: disc;
+  padding-left: 1.25rem;
+  margin: 0.45rem 0;
+}
+
+.tiptap-editor .ProseMirror ol {
+  list-style-type: decimal;
+  padding-left: 1.25rem;
+  margin: 0.45rem 0;
+}
+
+.tiptap-editor .ProseMirror ul[data-type="taskList"] {
+  list-style: none;
+  padding-left: 0;
+}
+
+.tiptap-editor .ProseMirror ul[data-type="taskList"] li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin: 0.3rem 0;
+}
+
+.tiptap-editor .ProseMirror blockquote {
+  border-left: 2px solid #d4d4d8;
+  padding-left: 0.85rem;
+  color: #52525b;
+  margin: 0.7rem 0;
+}
+
+.tiptap-editor .ProseMirror code {
+  background: #f4f4f5;
+  color: #18181b;
+  padding: 0.1rem 0.32rem;
+  border-radius: 0.25rem;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 0.84em;
+}
+
+.tiptap-editor .ProseMirror pre {
+  background: #fafafa;
+  border: 1px solid #e4e4e7;
+  border-radius: 0.5rem;
+  padding: 0.75rem 0.9rem;
+  overflow-x: auto;
+  margin: 0.65rem 0;
+}
+
+.tiptap-editor .ProseMirror pre code {
+  background: transparent;
+  padding: 0;
+}
+
+/* Signature Heptabase soft yellow marker highlight */
+.tiptap-editor .ProseMirror mark {
+  background-color: #fef08a;
+  color: #18181b;
+  border-radius: 0.15rem;
+  padding: 0.05rem 0.15rem;
+}
+
+.tiptap-editor .ProseMirror img.sl-note-image,
+.tiptap-editor .ProseMirror img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 0.5rem;
+  border: 1px solid #e4e4e7;
+  margin: 0.65rem 0;
+  cursor: pointer;
+}
+
+.tiptap-editor .ProseMirror img.ProseMirror-selectednode {
+  outline: 2px solid #18181b;
+  outline-offset: 2px;
+}
+
+/* Clean React Flow light chrome */
+.react-flow__controls {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06) !important;
+  border: 1px solid #e4e4e7 !important;
+  border-radius: 8px !important;
+  overflow: hidden;
+}
+
+.react-flow__controls button {
+  background: #ffffff !important;
+  border-color: #e4e4e7 !important;
+  color: #52525b !important;
+}
+
+.react-flow__controls button:hover {
+  background: #f4f4f5 !important;
+  color: #18181b !important;
+}
+
+.react-flow__minimap {
+  background: #ffffff !important;
+  border: 1px solid #e4e4e7;
+  border-radius: 8px;
+}
+
+/* Keep interactive edge pill labels above SVG edge interaction paths */
+.react-flow__edgelabel-renderer {
+  z-index: 1001 !important;
+}
+
+/* In Select mode, a drag can begin over card text as well as empty space. */
+[data-cursor-mode="select"] .react-flow__node {
+  pointer-events: none !important;
+}
+
+[data-cursor-mode="select"] .react-flow__node :is(
+  [data-node-header], button, input, textarea, select, a, [contenteditable],
+  .react-flow__handle, .react-flow__resize-control
+) {
+  pointer-events: auto;
+}
+
+/* Prevent accidental native text selection inside nodes during canvas marquee selection drag */
+[data-marquee-dragging="true"],
+[data-marquee-dragging="true"] .react-flow * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+[data-marquee-dragging="true"] .react-flow__node * {
+  pointer-events: none !important;
+}
+
+.reduce-motion *,
+.reduce-motion *::before,
+.reduce-motion *::after {
+  animation-duration: 0.001ms !important;
+  transition-duration: 0.001ms !important;
+}
+
+textarea {
+  resize: none;
+}
