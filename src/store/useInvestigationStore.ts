@@ -2429,9 +2429,17 @@ export const useInvestigationStore = create<InvestigationStore>()(
               ];
             }
 
+            const activeArchId = get().activeArchiveId;
             return {
               ...cur,
               sources: [newSource, ...cur.sources],
+              archives: activeArchId
+                ? (cur.archives || []).map((a) =>
+                    a.id === activeArchId && !a.memberIds.includes(newSource.id)
+                      ? { ...a, memberIds: [...a.memberIds, newSource.id] }
+                      : a
+                  )
+                : cur.archives || [],
               cardLayouts: nextLayouts,
               edges: nextEdges,
             };
@@ -2861,9 +2869,17 @@ export const useInvestigationStore = create<InvestigationStore>()(
               rawLayouts,
               cur.groups
             );
+            const activeArchId = get().activeArchiveId;
             return {
               ...cur,
               notes: [note, ...cur.notes],
+              archives: activeArchId
+                ? (cur.archives || []).map((a) =>
+                    a.id === activeArchId && !a.memberIds.includes(note.id)
+                      ? { ...a, memberIds: [...a.memberIds, note.id] }
+                      : a
+                  )
+                : cur.archives || [],
               cardLayouts: stacked,
               edges: [
                 ...cur.edges,
@@ -3903,21 +3919,31 @@ export const useInvestigationStore = create<InvestigationStore>()(
             title: `${orig.title} (copy)`,
             updatedAt: new Date().toISOString(),
           };
-          updateActiveSession((cur) => ({
-            ...cur,
-            notes: [clone, ...cur.notes],
-            cardLayouts: {
-              ...cur.cardLayouts,
-              [clone.id]: {
-                x: Math.round(origRect.x + 36),
-                y: Math.round(origRect.y + 36),
-                width: origLayout?.width || 310,
-                height: origLayout?.height || 260,
-                color: origLayout?.color || "sage",
-                manuallyMoved: true,
+          updateActiveSession((cur) => {
+            const activeArchId = get().activeArchiveId;
+            return {
+              ...cur,
+              notes: [clone, ...cur.notes],
+              archives: activeArchId
+                ? (cur.archives || []).map((a) =>
+                    a.id === activeArchId && !a.memberIds.includes(clone.id)
+                      ? { ...a, memberIds: [...a.memberIds, clone.id] }
+                      : a
+                  )
+                : cur.archives || [],
+              cardLayouts: {
+                ...cur.cardLayouts,
+                [clone.id]: {
+                  x: Math.round(origRect.x + 36),
+                  y: Math.round(origRect.y + 36),
+                  width: origLayout?.width || 310,
+                  height: origLayout?.height || 260,
+                  color: origLayout?.color || "sage",
+                  manuallyMoved: true,
+                },
               },
-            },
-          }));
+            };
+          });
           set({ selectedCanvasIds: [clone.id] });
           return clone;
         },

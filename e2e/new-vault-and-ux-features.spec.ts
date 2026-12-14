@@ -879,4 +879,53 @@ test.describe("Vault, Panels, Images, Sidebar UX & Tab Caching", () => {
 
     expect(errors).toEqual([]);
   });
+
+  test("extracting a note from a highlight inside an archive places the note inside the archive rather than its parent canvas", async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    await page.goto("/");
+
+    // 1. Right-click a source card on the root canvas and collapse it into an Archive
+    const rootSource = page.locator(".react-flow__node-browserCard").first();
+    await expect(rootSource).toBeVisible();
+    const initialRootNotes = await page
+      .locator(".react-flow__node-noteCard")
+      .count();
+
+    await rootSource.locator("[data-node-header]").click({ button: "right" });
+    const ctxMenu = page.getByRole("menu", { name: "Canvas context menu" });
+    await expect(ctxMenu).toBeVisible();
+    await ctxMenu
+      .getByRole("menuitem", { name: /Collapse into Archive note/i })
+      .click();
+
+    const archiveNode = page.locator(".react-flow__node-archiveCard").first();
+    await expect(archiveNode).toBeVisible();
+
+    // 2. Zoom / enter into the Archive canvas
+    await archiveNode.getByRole("button", { name: /Zoom into archive/i }).click();
+    const sourceInsideArchive = page
+      .locator(".react-flow__node-browserCard")
+      .first();
+    await expect(sourceInsideArchive).toBeVisible();
+    await expect(page.locator(".react-flow__node-noteCard")).toHaveCount(0);
+
+    // 3. Extract a quote/highlight note from the source while inside the Archive
+    await sourceInsideArchive
+      .getByRole("button", { name: /Extract quote from/i })
+      .click();
+
+    // 4. The extracted note MUST appear inside the active Archive canvas!
+    await expect(page.locator(".react-flow__node-noteCard")).toHaveCount(1);
+
+    // 5. Navigate back to parent root canvas and confirm the extracted note did NOT leak onto root
+    await page.getByRole("button", { name: "Root Canvas", exact: true }).click();
+    await expect(page.locator(".react-flow__node-archiveCard")).toBeVisible();
+    await expect(page.locator(".react-flow__node-noteCard")).toHaveCount(
+      initialRootNotes
+    );
+
+    expect(errors).toEqual([]);
+  });
 });
