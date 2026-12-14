@@ -315,27 +315,48 @@ test.describe("Vault, Panels, Images, Sidebar UX & Tab Caching", () => {
     await expect(
       aiDialog.getByRole("button", { name: "Summarize into archives" })
     ).toHaveAttribute("aria-pressed", "true");
+    await expect(
+      aiDialog.getByRole("button", { name: "Archive → Archive chain" })
+    ).toHaveAttribute("aria-pressed", "true");
 
     await aiDialog.getByRole("button", { name: "Analyze & Organize" }).click();
     const preview = aiDialog.getByTestId("ai-organize-plan-preview");
     await expect(preview).toBeVisible();
     await expect(
-      preview.getByText(/Topical Summarization Archives/i)
+      preview.getByText(/Phase 1 · Topical Summarization Archives/i)
+    ).toBeVisible();
+    await expect(
+      preview.getByText(/Phase 2 · Post-Archive Root Layout/i)
     ).toBeVisible();
 
-    // Ensure AI NEVER names archives after generic workflow stages
+    // Ensure AI NEVER names archives after generic workflow stages and NEVER mentions symlinks
     const archivesListText = await preview
       .getByTestId("ai-organize-archives-list")
       .innerText();
     expect(archivesListText).not.toMatch(/Personal Synthesis/i);
     expect(archivesListText).not.toMatch(/Active Recall/i);
+    expect(archivesListText).not.toMatch(/symlink/i);
     expect(archivesListText).toMatch(/Summary of /i);
 
     await aiDialog.getByRole("button", { name: "Apply AI Organization" }).click();
     await expect(aiDialog).toBeHidden();
 
-    // Verify at least one real Archive node was created on the canvas
-    await expect(page.locator(".react-flow__node-archiveCard")).not.toHaveCount(0);
+    // Verify AI Organize created NO symlinks and placed Archives cleanly L -> R on the root canvas
+    await expect(page.locator(".react-flow__node-symlinkCard")).toHaveCount(0);
+    const archiveNodes = page.locator(".react-flow__node-archiveCard");
+    const archCount = await archiveNodes.count();
+    expect(archCount).toBeGreaterThanOrEqual(1);
+
+    if (archCount >= 2) {
+      const box0 = (await archiveNodes.nth(0).boundingBox())!;
+      const box1 = (await archiveNodes.nth(1).boundingBox())!;
+      // Archive 1 and Archive 2 sit cleanly in L->R columns without overlapping!
+      const leftBox = box0.x < box1.x ? box0 : box1;
+      const rightBox = box0.x < box1.x ? box1 : box0;
+      expect(rightBox.x).toBeGreaterThan(leftBox.x + leftBox.width - 2);
+      // Verify an arrow links the archives on the root canvas
+      expect(await page.locator(".react-flow__edge").count()).toBeGreaterThanOrEqual(1);
+    }
 
     // Undo restores everything in 1 step
     await page.keyboard.press("ControlOrMeta+z");

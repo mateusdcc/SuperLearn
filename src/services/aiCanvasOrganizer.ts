@@ -25,6 +25,8 @@ export interface AiOrganizeCapabilities {
   allowCreateEdges: boolean;
   allowRegroup: boolean;
   allowArchive: boolean;
+  /** Arrange created archives as a left-to-right output-linked chain (Archive 1 -> Archive 2 -> Archive 3) */
+  chainArchives: boolean;
 }
 
 export interface AiOrganizeModeMeta {
@@ -52,15 +54,16 @@ export const AI_ORGANIZE_MODES: AiOrganizeModeMeta[] = [
   {
     id: "archive-distill",
     label: "Archive & Distill",
-    shortDesc: "Bundle topic notes + sources into summarized Archive folders (with symlinks)",
+    shortDesc: "First archive sequentially by topic, then organize into an Archive → Archive chain",
     guidance:
-      "Identify distinct domain subtopics across sources and notes (e.g., 'Bipolarity & Sleep', 'Genetics & Heritability') and bundle each topic into a summarization Archive containing its notes, sources, a genuine multi-sentence synthesis summary, and 2-4 takeaway outputs. Use symlinkMemberIds for shared sources/notes needed in multiple places. NEVER archive by generic card type or workflow stage like 'Personal Synthesis' or 'Active Recall'.",
+      "ALWAYS execute in strict 2-phase order: (1) FIRST sequentially archive distinct domain subtopics (Archive 1, then Archive 2 checking if it needs outputs/cloned sources from Archive 1, then Archive 3, etc., leaving unarchived cards on the root; NEVER symlink anything; NEVER use generic stage names like 'Personal Synthesis' or 'Active Recall'). (2) SECOND organize the post-archive root canvas cleanly left-to-right as an output-linked Archive → Archive → Archive chain plus remaining root cards.",
     preset: {
       allowDeleteEdges: true,
       allowMoveEdges: true,
       allowCreateEdges: true,
       allowRegroup: true,
       allowArchive: true,
+      chainArchives: true,
     },
   },
   {
@@ -534,11 +537,10 @@ function deriveTopicTitle(
 function synthesizeTopicalArchive(
   topicTitle: string,
   movedCards: CardDigest[],
-  symlinkedCards: CardDigest[],
   clonedSources: CardDigest[],
   session: CaseSessionState
 ): { summary: string; outputs: string[] } {
-  const allCards = [...movedCards, ...symlinkedCards, ...clonedSources];
+  const allCards = [...movedCards, ...clonedSources];
   const noteById = new Map(session.notes.map((n) => [n.id, n]));
   const srcById = new Map(session.sources.map((s) => [s.id, s]));
 
@@ -588,8 +590,8 @@ function synthesizeTopicalArchive(
   }
 
   const lead = `Summary of ${topicTitle} (${countsDesc.join(" + ")}${
-    symlinkedCards.length > 0
-      ? `, including ${symlinkedCards.length} symlinked reference${symlinkedCards.length === 1 ? "" : "s"}`
+    clonedSources.length > 0
+      ? `, +${clonedSources.length} cloned source${clonedSources.length === 1 ? "" : "s"}`
       : ""
   }):`;
 
@@ -601,7 +603,7 @@ function synthesizeTopicalArchive(
           .slice(0, 4)
           .join(", ")} into a single topical reference.`;
 
-  // Derive concise takeaway outputs (prefer note titles / first clauses over generic labels)
+  // Derive concise takeaway outputs (prefer note titles / source concepts)
   const outputs: string[] = [];
   const seenOut = new Set<string>();
   const addOut = (raw: string) => {
@@ -629,6 +631,27 @@ function synthesizeTopicalArchive(
   };
 }
 
+function pickBestOutputForTarget(
+  outputs: string[],
+  targetTokens: Set<string>
+): { index: number; label: string } {
+  if (outputs.length === 0) return { index: 0, label: "Key synthesis" };
+  let bestIdx = 0;
+  let bestHits = -1;
+  outputs.forEach((out, idx) => {
+    const toks = tokenize(out);
+    let hits = 0;
+    for (const t of toks) {
+      if (targetTokens.has(t)) hits++;
+    }
+    if (hits > bestHits) {
+      bestHits = hits;
+      bestIdx = idx;
+    }
+  });
+  return { index: bestIdx, label: outputs[bestIdx] };
+}
+
 function buildOfflineSemanticPlan(
   caseDef: CaseDefinition,
   session: CaseSessionState,
@@ -653,16 +676,322 @@ function buildOfflineSemanticPlan(
     return computeSemanticOverlap(a, b, docFreq, digests.length);
   };
 
+  // =========================================================================
+  // PHASE 1: SEQUENTIAL TOPICAL ARCHIVING FIRST (Archive 1 -> Archive 2 -> ...)
+  // Never symlink anything. Later archives inspect earlier archives to see if
+  // they depend on an earlier archive's output or need a cloned source.
+  // Cards that don't fit into any topical archive stay on the root canvas.
+  // =========================================================================
+  const archives: AiOrganizeArchivePlan[] = [];
+  const archivedCardIds = new Set<string>();
+  const archiveMeta: {
+    id: string;
+    title: string;
+    members: CardDigest[];
+    memberIdSet: Set<string>;
+    clonedSources: CardDigest[];
+    outputs: string[];
+    tokens: Set<string>;
+    termFreq: Map<string, number>;
+    avgStage: number;
+  }[] = [];
+
+  const promptAsksArchive = /\b(archiv|summariz|distill|consolidat)/i.test(
+    instruction || ""
+  );
+  const minCardsForAutoArchive =
+    mode === "archive-distill" || promptAsksArchive ? 3 : 8;
+  const shouldProposeArchives =
+    capabilities.allowArchive &&
+    mode !== "links-only" &&
+    mode !== "structure-sections" &&
+    digests.length >= minCardsForAutoArchive;
+
+  // Build raw undirected edge adjacency from existing board edges for topical clustering
+  const rawEdgeNeighbors = new Map<string, Set<string>>();
+  for (const d of digests) rawEdgeNeighbors.set(d.id, new Set());
+  for (const e of session.edges) {
+    if (byId.has(e.source) && byId.has(e.target) && e.source !== e.target) {
+      rawEdgeNeighbors.get(e.source)?.add(e.target);
+      rawEdgeNeighbors.get(e.target)?.add(e.source);
+    }
+  }
+
+  const topicAffinity = (a: CardDigest, b: CardDigest) => {
+    const ov = pairScore(a.id, b.id);
+    const linkedBoost = rawEdgeNeighbors.get(a.id)?.has(b.id) ? 0.22 : 0;
+    const sharedUrl =
+      a.urls.length > 0 && b.urls.some((u) => a.urls.includes(u)) ? 0.25 : 0;
+    const crossKindBoost =
+      ((a.kind === "note" && (b.kind === "browser" || b.kind === "stacked-web")) ||
+        (b.kind === "note" && (a.kind === "browser" || a.kind === "stacked-web"))) &&
+      ov.score >= 0.04
+        ? 0.09
+        : 0;
+    return {
+      score: ov.score + linkedBoost + sharedUrl + crossKindBoost,
+      rawScore: ov.score,
+      sharedTerms: ov.sharedTerms,
+    };
+  };
+
+  const commitSequentialArchive = (
+    rawTitle: string | null,
+    movedCluster: CardDigest[],
+    sharedTermsHint: string[]
+  ) => {
+    const planArchId = `plan-arch-${archives.length + 1}`;
+    const clusterTokens = new Set<string>();
+    const clusterTf = new Map<string, number>();
+    for (const c of movedCluster) {
+      for (const t of c.tokens) clusterTokens.add(t);
+      for (const [t, f] of c.termFreq) {
+        clusterTf.set(t, (clusterTf.get(t) || 0) + f);
+      }
+    }
+
+    // Sequential check against ALL previously created archives (Archive 1 .. k-1):
+    // Does this new archive need any output or cloned source from an earlier archive?
+    const dependsOnArchiveIds: string[] = [];
+    const clonedSources: CardDigest[] = [];
+    const clonedSourceIds = new Set<string>();
+
+    for (const prev of archiveMeta) {
+      let hasDependency = false;
+
+      // Check direct board edges from movedCluster to prev's members
+      for (const m of movedCluster) {
+        const neighbors = rawEdgeNeighbors.get(m.id);
+        if (!neighbors) continue;
+        for (const nid of neighbors) {
+          if (prev.memberIdSet.has(nid)) {
+            hasDependency = true;
+            // If this card directly links to a raw SOURCE inside prev, clone that source into this archive!
+            const prevCard = byId.get(nid);
+            if (
+              prevCard &&
+              (prevCard.kind === "browser" || prevCard.kind === "stacked-web") &&
+              !clonedSourceIds.has(prevCard.id) &&
+              clonedSources.length < 2
+            ) {
+              clonedSourceIds.add(prevCard.id);
+              clonedSources.push(prevCard);
+            }
+          }
+        }
+      }
+
+      // Check strong semantic overlap with prev's sources or aggregate topic
+      if (!hasDependency) {
+        let bestOverlap = 0;
+        let bestPrevSource: CardDigest | null = null;
+        for (const prevMember of prev.members) {
+          for (const m of movedCluster) {
+            const ov = pairScore(m.id, prevMember.id).score;
+            if (ov > bestOverlap) {
+              bestOverlap = ov;
+              if (prevMember.kind === "browser" || prevMember.kind === "stacked-web") {
+                bestPrevSource = prevMember;
+              }
+            }
+          }
+        }
+        if (bestOverlap >= 0.1) {
+          hasDependency = true;
+          if (
+            bestPrevSource &&
+            bestOverlap >= 0.18 &&
+            !clonedSourceIds.has(bestPrevSource.id) &&
+            clonedSources.length < 2
+          ) {
+            clonedSourceIds.add(bestPrevSource.id);
+            clonedSources.push(bestPrevSource);
+          }
+        }
+      }
+
+      if (hasDependency) {
+        dependsOnArchiveIds.push(prev.id);
+      }
+    }
+
+    const topicTitle =
+      rawTitle && !isGenericStageTitle(rawTitle)
+        ? rawTitle.slice(0, 56)
+        : deriveTopicTitle(
+            [...movedCluster, ...clonedSources],
+            docFreq,
+            digests.length,
+            caseDef.title
+          );
+
+    const { summary, outputs } = synthesizeTopicalArchive(
+      topicTitle,
+      movedCluster,
+      clonedSources,
+      session
+    );
+
+    movedCluster.forEach((c) => archivedCardIds.add(c.id));
+
+    const avgStage =
+      movedCluster.reduce((acc, c) => acc + roleStage(c.kind), 0) /
+      Math.max(1, movedCluster.length);
+
+    archiveMeta.push({
+      id: planArchId,
+      title: topicTitle,
+      members: movedCluster,
+      memberIdSet: new Set(movedCluster.map((m) => m.id)),
+      clonedSources,
+      outputs,
+      tokens: clusterTokens,
+      termFreq: clusterTf,
+      avgStage,
+    });
+
+    const depNote =
+      dependsOnArchiveIds.length > 0
+        ? ` · builds on ${dependsOnArchiveIds
+            .map((did) => archiveMeta.find((a) => a.id === did)?.title || did)
+            .join(", ")}`
+        : "";
+    const cloneNote =
+      clonedSources.length > 0
+        ? ` · cloned ${clonedSources.length} source${clonedSources.length === 1 ? "" : "s"}`
+        : "";
+
+    archives.push({
+      id: planArchId,
+      title: topicTitle,
+      summary,
+      outputs,
+      memberIds: movedCluster.map((m) => m.id),
+      cloneSourceIds:
+        clonedSources.length > 0 ? clonedSources.map((s) => s.id) : undefined,
+      dependsOnArchiveIds:
+        dependsOnArchiveIds.length > 0 ? dependsOnArchiveIds : undefined,
+      reason: `Archive #${archives.length + 1}: ${topicTitle}${
+        sharedTermsHint.length > 0 ? ` (${sharedTermsHint.slice(0, 3).join(", ")})` : ""
+      }${depNote}${cloneNote}`,
+    });
+  };
+
+  if (shouldProposeArchives) {
+    const minClusterSize = mode === "archive-distill" ? 2 : 3;
+    const maxClusterSize = digests.length >= 14 ? 5 : 4;
+    const maxArchives = Math.max(2, Math.min(6, Math.floor(digests.length / 2)));
+
+    // Step 1A: Any user-created DOMAIN-NAMED sections (never generic workflow stages!)
+    for (const grp of session.groups || []) {
+      if (archives.length >= maxArchives) break;
+      if (isGenericStageTitle(grp.title)) continue;
+      const grpMembers = digests.filter(
+        (d) =>
+          session.cardLayouts[d.id]?.groupId === grp.id &&
+          !archivedCardIds.has(d.id)
+      );
+      if (grpMembers.length < minClusterSize) continue;
+      commitSequentialArchive(grp.title, grpMembers, []);
+    }
+
+    // Step 1B: Iterative sequential discovery (Archive 1, then Archive 2 from remaining, then Archive 3...)
+    const minAffinity = mode === "archive-distill" ? 0.05 : 0.12;
+    while (archives.length < maxArchives) {
+      const remaining = digests.filter((d) => !archivedCardIds.has(d.id));
+      if (remaining.length < minClusterSize) break;
+
+      // Score every candidate seed + its top cohesive unarchived peers
+      let bestCandidate: {
+        cluster: CardDigest[];
+        cohesion: number;
+        sharedTerms: string[];
+        foundationalScore: number;
+      } | null = null;
+
+      for (const seed of remaining) {
+        const peers = remaining
+          .filter((other) => other.id !== seed.id)
+          .map((other) => ({
+            other,
+            ...topicAffinity(seed, other),
+          }))
+          .filter((p) => p.score >= minAffinity)
+          .sort((a, b) => b.score - a.score);
+
+        if (peers.length === 0) continue;
+
+        const pickedPeers = peers.slice(0, maxClusterSize - 1);
+        const cluster = [seed, ...pickedPeers.map((p) => p.other)];
+        if (cluster.length < minClusterSize) continue;
+
+        // If we haven't created any archive yet AND chainArchives is off, keep at least 1 card on root
+        if (
+          !capabilities.chainArchives &&
+          archivedCardIds.size + cluster.length >= digests.length
+        ) {
+          if (cluster.length > minClusterSize) {
+            cluster.pop();
+          } else {
+            continue;
+          }
+        }
+
+        const avgPair =
+          pickedPeers.reduce((acc, p) => acc + p.score, 0) / pickedPeers.length;
+        const hasSource = cluster.some(
+          (c) => c.kind === "browser" || c.kind === "stacked-web"
+        );
+        const hasNote = cluster.some((c) => c.kind === "note");
+        const mixBonus = hasSource && hasNote ? 0.14 : 0;
+        // Prefer foundational source-anchored clusters earlier in the sequence (Archive 1 -> Archive 2 -> Archive 3)
+        const avgRole =
+          cluster.reduce((acc, c) => acc + roleStage(c.kind), 0) / cluster.length;
+        const foundationalScore = (3 - avgRole) * 0.04;
+        const cohesion = avgPair + mixBonus + foundationalScore;
+
+        if (!bestCandidate || cohesion > bestCandidate.cohesion) {
+          bestCandidate = {
+            cluster,
+            cohesion,
+            sharedTerms: Array.from(
+              new Set(pickedPeers.flatMap((p) => p.sharedTerms))
+            ).slice(0, 3),
+            foundationalScore,
+          };
+        }
+      }
+
+      if (!bestCandidate) break;
+      commitSequentialArchive(
+        null,
+        bestCandidate.cluster,
+        bestCandidate.sharedTerms
+      );
+    }
+  }
+
+  // =========================================================================
+  // PHASE 2: ORGANIZE THE POST-ARCHIVE ROOT CANVAS (SECOND!)
+  // Root items = [...createdArchives, ...remainingUnarchivedCards]
+  // =========================================================================
+  const remainingDigests = digests.filter((d) => !archivedCardIds.has(d.id));
+  const remainingIdSet = new Set(remainingDigests.map((d) => d.id));
+  const archiveById = new Map(archiveMeta.map((a) => [a.id, a]));
+
   const deleteEdges: AiOrganizeEdgeDelete[] = [];
   const moveEdges: AiOrganizeEdgeMove[] = [];
   const createEdges: AiOrganizeEdgeCreate[] = [];
 
   const deletedIds = new Set<string>();
-  const keptEdges: EvidenceEdge[] = [];
+  const keptRootEdges: EvidenceEdge[] = [];
 
-  // 1. Inspect every existing arrow for deletion (duplicates, self-loops, noisy unrelated arrows)
+  // 2A. Audit & curate existing edges whose endpoints remain on the root canvas
   const seenPairs = new Map<string, EvidenceEdge>();
   for (const edge of session.edges) {
+    if (!remainingIdSet.has(edge.source) || !remainingIdSet.has(edge.target)) {
+      continue;
+    }
     const src = byId.get(edge.source);
     const tgt = byId.get(edge.target);
 
@@ -680,7 +1009,6 @@ function buildOfflineSemanticPlan(
     const pairKey = [edge.source, edge.target].sort().join("::");
     const prev = seenPairs.get(pairKey);
     if (prev && capabilities.allowDeleteEdges) {
-      // Delete the weaker-labeled duplicate arrow between the same pair
       const keepNew = isGenericLabel(prev.label) && !isGenericLabel(edge.label);
       const dropEdge = keepNew ? prev : edge;
       if (!deletedIds.has(dropEdge.id)) {
@@ -699,6 +1027,9 @@ function buildOfflineSemanticPlan(
   }
 
   for (const edge of session.edges) {
+    if (!remainingIdSet.has(edge.source) || !remainingIdSet.has(edge.target)) {
+      continue;
+    }
     if (deletedIds.has(edge.id)) continue;
     const src = byId.get(edge.source);
     const tgt = byId.get(edge.target);
@@ -706,18 +1037,16 @@ function buildOfflineSemanticPlan(
 
     const { score, sharedTerms } = pairScore(src.id, tgt.id);
 
-    // Detect low-value noisy generic arrow with zero conceptual overlap
     const isNoisyUnrelated =
-      digests.length >= 3 &&
+      remainingDigests.length >= 3 &&
       isGenericLabel(edge.label) &&
       score < 0.025 &&
       sharedTerms.length === 0;
 
     if (isNoisyUnrelated && capabilities.allowDeleteEdges) {
-      // Check if AI should RETARGET (move) instead of deleting when source has a much stronger match
       let bestAlt: { id: string; score: number; sharedTerms: string[] } | null = null;
       if (capabilities.allowMoveEdges) {
-        for (const cand of digests) {
+        for (const cand of remainingDigests) {
           if (cand.id === src.id || cand.id === tgt.id) continue;
           const alreadyLinked = session.edges.some(
             (e) =>
@@ -746,7 +1075,7 @@ function buildOfflineSemanticPlan(
           label: rel.label,
           reason: `Moved unrelated arrow from "${tgt.title}" → "${altCard.title}" (shared: ${bestAlt.sharedTerms.slice(0, 2).join(", ")})`,
         });
-        keptEdges.push({
+        keptRootEdges.push({
           ...edge,
           source: src.id,
           target: altCard.id,
@@ -764,7 +1093,6 @@ function buildOfflineSemanticPlan(
       continue;
     }
 
-    // 2. Inspect surviving arrows for smart MOVE / reverse / side-alignment / relabeling
     if (capabilities.allowMoveEdges) {
       let moved = false;
       const patch: AiOrganizeEdgeMove = {
@@ -773,7 +1101,6 @@ function buildOfflineSemanticPlan(
       };
       const reasons: string[] = [];
 
-      // Case A: Backward flow from synthesis/recall -> foundational browser card with generic label
       const srcStage = roleStage(src.kind);
       const tgtStage = roleStage(tgt.kind);
       if (
@@ -793,7 +1120,6 @@ function buildOfflineSemanticPlan(
         );
         moved = true;
       } else {
-        // Case B: Goal card leaving from generic side instead of matching checklist item handle
         if (
           src.kind === "goal" &&
           src.goalItems &&
@@ -823,7 +1149,6 @@ function buildOfflineSemanticPlan(
           }
         }
 
-        // Case C: Upgrade generic/empty label to a clear semantic verb
         if (isGenericLabel(edge.label)) {
           const rel = inferSemanticRelation(src, tgt, sharedTerms);
           patch.kind = rel.kind;
@@ -832,7 +1157,6 @@ function buildOfflineSemanticPlan(
           moved = true;
         }
 
-        // Case D: Move awkward vertical/inverted handles on cross-stage links to clean L->R right->left
         if (
           !edge.sourceHandle?.startsWith("item-") &&
           srcStage < tgtStage &&
@@ -851,7 +1175,7 @@ function buildOfflineSemanticPlan(
       if (moved) {
         patch.reason = reasons.join("; ");
         moveEdges.push(patch);
-        keptEdges.push({
+        keptRootEdges.push({
           ...edge,
           source: patch.source ?? edge.source,
           target: patch.target ?? edge.target,
@@ -864,20 +1188,118 @@ function buildOfflineSemanticPlan(
       }
     }
 
-    keptEdges.push(edge);
+    keptRootEdges.push(edge);
   }
 
-  // 3. Create missing high-confidence semantic arrows (especially connecting unlinked stacks, notes, goals)
-  if (capabilities.allowCreateEdges && digests.length >= 2) {
+  // 2B. Build Archive -> Archive output links (and Archive -> Root Card links)
+  const createdArchivePairs = new Set<string>();
+  const addArchiveEdge = (
+    srcArch: (typeof archiveMeta)[number],
+    targetId: string,
+    targetTitle: string,
+    targetTokens: Set<string>,
+    kind: EvidenceEdgeKind,
+    reason: string
+  ) => {
+    const key = `${srcArch.id}->${targetId}`;
+    if (createdArchivePairs.has(key)) return;
+    createdArchivePairs.add(key);
+    const out = pickBestOutputForTarget(srcArch.outputs, targetTokens);
+    createEdges.push({
+      source: srcArch.id,
+      target: targetId,
+      sourceOutputIndex: out.index,
+      sourceOutputLabel: out.label,
+      targetHandle: "left",
+      kind,
+      label: `feeds ${out.label.slice(0, 28)}`,
+      reason,
+    });
+  };
+
+  if (archives.length > 0 && (capabilities.allowCreateEdges || capabilities.chainArchives)) {
+    // 1. Connect archives based on explicit sequential dependencies (Archive j [output] -> Archive k)
+    for (let k = 1; k < archiveMeta.length; k++) {
+      const cur = archiveMeta[k];
+      const curPlan = archives[k];
+      const deps = curPlan.dependsOnArchiveIds || [];
+      let linkedToEarlier = false;
+
+      for (const depId of deps) {
+        const prev = archiveById.get(depId);
+        if (!prev) continue;
+        addArchiveEdge(
+          prev,
+          cur.id,
+          cur.title,
+          cur.tokens,
+          "DERIVES",
+          `"${cur.title}" builds on output from "${prev.title}"`
+        );
+        linkedToEarlier = true;
+      }
+
+      // 2. When Archive Chain (A -> A -> A) option is enabled, ensure every archive connects cleanly in the chain
+      if (capabilities.chainArchives && !linkedToEarlier) {
+        const prev = archiveMeta[k - 1];
+        addArchiveEdge(
+          prev,
+          cur.id,
+          cur.title,
+          cur.tokens,
+          "DERIVES",
+          `Chained "${prev.title}" → "${cur.title}" in sequential reading progression`
+        );
+      }
+    }
+
+    // 3. Connect relevant archives to remaining unarchived root cards (e.g., final synthesis / recall cards)
+    if (capabilities.allowCreateEdges && remainingDigests.length > 0) {
+      for (const rootCard of remainingDigests) {
+        // Check if an existing boundary edge will already rewire an archive to this rootCard
+        let bestArch: { arch: (typeof archiveMeta)[number]; score: number } | null = null;
+        for (const arch of archiveMeta) {
+          const alreadyBoundary = session.edges.some(
+            (e) =>
+              (arch.memberIdSet.has(e.source) && e.target === rootCard.id) ||
+              (e.source === rootCard.id && arch.memberIdSet.has(e.target))
+          );
+          if (alreadyBoundary) {
+            bestArch = null;
+            break;
+          }
+          const score = Math.max(
+            ...arch.members.map((m) => pairScore(m.id, rootCard.id).score)
+          );
+          if (score >= 0.06 && (!bestArch || score > bestArch.score)) {
+            bestArch = { arch, score };
+          }
+        }
+        if (bestArch) {
+          addArchiveEdge(
+            bestArch.arch,
+            rootCard.id,
+            rootCard.title,
+            rootCard.tokens,
+            rootCard.kind === "flashcard" ? "DERIVES" : "SUPPORTS",
+            `Connected "${bestArch.arch.title}" output → root card "${rootCard.title}"`
+          );
+        }
+      }
+    }
+  }
+
+  // 2C. Connect remaining isolated root cards to each other (when allowed)
+  if (capabilities.allowCreateEdges && remainingDigests.length >= 2) {
     const degree = new Map<string, number>();
-    for (const d of digests) degree.set(d.id, 0);
-    for (const e of keptEdges) {
+    for (const d of remainingDigests) degree.set(d.id, 0);
+    for (const e of keptRootEdges) {
       degree.set(e.source, (degree.get(e.source) || 0) + 1);
       degree.set(e.target, (degree.get(e.target) || 0) + 1);
     }
 
     const isLinked = (aId: string, bId: string) =>
-      keptEdges.some(
+      keptRootEdges.some(
         (e) =>
           (e.source === aId && e.target === bId) ||
           (e.source === bId && e.target === aId)
@@ -888,13 +1310,13 @@ function buildOfflineSemanticPlan(
           (e.source === bId && e.target === aId)
       );
 
-    // Connect isolated cards first, then strong unlinked conceptual pairs (cap at 4 new arrows to keep board clean)
-    const prioritized = [...digests].sort(
+    const prioritized = [...remainingDigests].sort(
       (a, b) => (degree.get(a.id) || 0) - (degree.get(b.id) || 0)
     );
 
+    let rootCreated = 0;
     for (const card of prioritized) {
-      if (createEdges.length >= 4) break;
+      if (rootCreated >= 4) break;
       const deg = degree.get(card.id) || 0;
       if (deg >= 2) continue;
 
@@ -904,7 +1326,7 @@ function buildOfflineSemanticPlan(
         sharedTerms: string[];
       } | null = null;
 
-      for (const other of digests) {
+      for (const other of remainingDigests) {
         if (other.id === card.id || isLinked(card.id, other.id)) continue;
         const ov = pairScore(card.id, other.id);
         const minThreshold = deg === 0 ? 0.04 : 0.16;
@@ -917,7 +1339,6 @@ function buildOfflineSemanticPlan(
       }
 
       if (bestMatch) {
-        // Orient arrow naturally left -> right by intellectual role
         const cardStage = roleStage(card.kind);
         const otherStage = roleStage(bestMatch.other.kind);
         const src = cardStage <= otherStage ? card : bestMatch.other;
@@ -935,372 +1356,172 @@ function buildOfflineSemanticPlan(
         });
         degree.set(src.id, (degree.get(src.id) || 0) + 1);
         degree.set(tgt.id, (degree.get(tgt.id) || 0) + 1);
+        rootCreated++;
       }
     }
   }
 
-  // 4. Compute semantic Left-to-Right reading columns
-  const allActiveEdges: { source: string; target: string }[] = [
-    ...keptEdges.map((e) => ({ source: e.source, target: e.target })),
-    ...createEdges.map((e) => ({ source: e.source, target: e.target })),
-  ];
+  // 2D. Compute Left-to-Right Reading COLUMNS on the POST-ARCHIVE root canvas!
+  const columns: string[][] = [];
 
-  // Assign base stage by intellectual role, then nudge downstream targets to the right of their sources
-  const colRank = new Map<string, number>();
-  for (const d of digests) {
-    colRank.set(d.id, roleStage(d.kind));
-  }
+  if (archives.length > 0 && capabilities.chainArchives) {
+    // Clean Archive -> Archive -> Archive progression left-to-right!
+    // Unarchived foundational sources (with no incoming archive edge) can sit at the start;
+    // Archives flow strictly left-to-right (Archive 1 -> Archive 2 -> Archive 3);
+    // Remaining unarchived root cards sit cleanly in the final column(s) to the right!
+    const rootLeadingSources: string[] = [];
+    const rootTrailingCards: string[] = [];
 
-  for (let pass = 0; pass < 4; pass++) {
-    for (const e of allActiveEdges) {
-      const sR = colRank.get(e.source) ?? 0;
-      const tR = colRank.get(e.target) ?? 0;
-      const sCard = byId.get(e.source);
-      const tCard = byId.get(e.target);
-      if (!sCard || !tCard) continue;
-      // Avoid pushing a foundational source past a synthesis note in cyclic cases
-      if (tR <= sR && roleStage(tCard.kind) >= roleStage(sCard.kind)) {
-        colRank.set(e.target, Math.min(4, sR + 1));
+    for (const rc of remainingDigests) {
+      const feedsAnArchive = session.edges.some(
+        (e) => e.source === rc.id && archivedCardIds.has(e.target)
+      );
+      if (feedsAnArchive && (rc.kind === "browser" || rc.kind === "stacked-web")) {
+        rootLeadingSources.push(rc.id);
+      } else {
+        rootTrailingCards.push(rc.id);
       }
     }
-  }
 
-  // Compress ranks cleanly to 0..k
-  const distinctRanks = Array.from(new Set(colRank.values())).sort(
-    (a, b) => a - b
-  );
-  const columns: string[][] = distinctRanks.map((r) => {
-    const ids = digests.filter((d) => colRank.get(d.id) === r).map((d) => d.id);
-    // Keep closely connected cards vertically adjacent
-    return ids.sort((a, b) => {
-      const aCard = byId.get(a)!;
-      const bCard = byId.get(b)!;
-      return aCard.title.localeCompare(bCard.title);
-    });
-  });
-
-  // 5. Build clean thematic section groups when allowed
-  const groups: AiOrganizeGroupPlan[] = [];
-  if (capabilities.allowRegroup && digests.length >= 2) {
-    const stageNames = [
-      { title: "Primary Sources & Evidence", color: "sky" as CardColor },
-      { title: "Questions & Concept Links", color: "yellow" as CardColor },
-      { title: "Personal Synthesis", color: "sage" as CardColor },
-      { title: "Active Recall & Drills", color: "lavender" as CardColor },
-    ];
-
-    columns.forEach((colIds, colIdx) => {
-      if (colIds.length === 0) return;
-      const firstCard = byId.get(colIds[0]);
-      const fallbackMeta = stageNames[Math.min(colIdx, stageNames.length - 1)];
-      let title = fallbackMeta.title;
-      let color = fallbackMeta.color;
-
-      if (colIds.every((id) => byId.get(id)?.kind === "flashcard")) {
-        title = "Active Recall & Flashcards";
-        color = "lavender";
-      } else if (colIds.every((id) => byId.get(id)?.kind === "note")) {
-        title = "Personal Synthesis & Arguments";
-        color = "sage";
-      } else if (colIds.every((id) => byId.get(id)?.kind === "goal")) {
-        title = "Research Goals & Sub-Questions";
-        color = "yellow";
-      } else if (colIdx === 0 && firstCard?.kind === "browser") {
-        title = "Primary Sources & Foundations";
-        color = "sky";
-      }
-
-      groups.push({
-        title,
-        color,
-        memberIds: colIds,
+    if (rootLeadingSources.length > 0) {
+      columns.push(rootLeadingSources);
+    }
+    for (const arch of archiveMeta) {
+      columns.push([arch.id]);
+    }
+    if (rootTrailingCards.length > 0) {
+      rootTrailingCards.sort((a, b) => {
+        const ca = byId.get(a)!;
+        const cb = byId.get(b)!;
+        return roleStage(ca.kind) - roleStage(cb.kind) || ca.title.localeCompare(cb.title);
       });
-    });
-  }
-
-  // 5B. Propose TOPICAL SUMMARIZATION Archives when allowed
-  // Archives bundle domain-specific notes + sources together with a genuine summary.
-  // Generic workflow sections ("Personal Synthesis", "Active Recall & Drills", etc.) are NEVER archived.
-  const archives: AiOrganizeArchivePlan[] = [];
-  const promptAsksArchive = /\b(archiv|summariz|distill|consolidat)/i.test(
-    instruction || ""
-  );
-  const promptAsksClone = /\bclone\b/i.test(instruction || "");
-  const minCardsForAutoArchive =
-    mode === "archive-distill" || promptAsksArchive ? 3 : 8;
-  const shouldProposeArchives =
-    capabilities.allowArchive &&
-    mode !== "links-only" &&
-    mode !== "structure-sections" &&
-    digests.length >= minCardsForAutoArchive;
-
-  if (shouldProposeArchives) {
-    const usedForArchive = new Set<string>();
-    const minClusterSize = mode === "archive-distill" ? 2 : 3;
-
-    // Build undirected adjacency from kept + created edges for topical affinity
-    const edgeNeighbors = new Map<string, Set<string>>();
-    for (const d of digests) edgeNeighbors.set(d.id, new Set());
-    for (const e of allActiveEdges) {
-      edgeNeighbors.get(e.source)?.add(e.target);
-      edgeNeighbors.get(e.target)?.add(e.source);
+      columns.push(rootTrailingCards);
     }
-
-    const topicAffinity = (a: CardDigest, b: CardDigest) => {
-      const ov = pairScore(a.id, b.id);
-      const linkedBoost = edgeNeighbors.get(a.id)?.has(b.id) ? 0.2 : 0;
-      const sharedUrl =
-        a.urls.length > 0 && b.urls.some((u) => a.urls.includes(u)) ? 0.25 : 0;
-      // Bonus for pairing a source with a note on the same topic
-      const crossKindBoost =
-        ((a.kind === "note" && (b.kind === "browser" || b.kind === "stacked-web")) ||
-          (b.kind === "note" && (a.kind === "browser" || a.kind === "stacked-web"))) &&
-        ov.score >= 0.04
-          ? 0.08
-          : 0;
-      return {
-        score: ov.score + linkedBoost + sharedUrl + crossKindBoost,
-        rawScore: ov.score,
-        sharedTerms: ov.sharedTerms,
-      };
+  } else {
+    // General post-archive DAG column layout (archives + remaining root cards together)
+    const rootIds = [...archiveMeta.map((a) => a.id), ...remainingDigests.map((d) => d.id)];
+    const getBaseRank = (id: string) => {
+      const arch = archiveById.get(id);
+      if (arch) return Math.round(arch.avgStage);
+      const card = byId.get(id);
+      return card ? roleStage(card.kind) : 1;
     };
 
-    // Identify shared hub sources/cards connected across many different cards
-    const hubIds = new Set<string>();
-    for (const d of digests) {
-      if (d.kind === "browser" || d.kind === "stacked-web") {
-        const deg = edgeNeighbors.get(d.id)?.size || 0;
-        const strongPeers = digests.filter(
-          (other) => other.id !== d.id && pairScore(d.id, other.id).score >= 0.08
-        ).length;
-        if (deg >= 3 || strongPeers >= Math.max(4, Math.ceil(digests.length * 0.45))) {
-          hubIds.add(d.id);
+    const colRank = new Map<string, number>();
+    for (const id of rootIds) colRank.set(id, getBaseRank(id));
+
+    const postEdges: { source: string; target: string }[] = [
+      ...keptRootEdges.map((e) => ({ source: e.source, target: e.target })),
+      ...createEdges.map((e) => ({ source: e.source, target: e.target })),
+    ];
+
+    for (let pass = 0; pass < 4; pass++) {
+      for (const e of postEdges) {
+        const sR = colRank.get(e.source);
+        const tR = colRank.get(e.target);
+        if (sR === undefined || tR === undefined) continue;
+        if (tR <= sR && getBaseRank(e.target) >= getBaseRank(e.source)) {
+          colRank.set(e.target, Math.min(5, sR + 1));
         }
       }
     }
 
-    // Candidate 1: User-created DOMAIN-NAMED sections (explicitly skip generic stage names!)
-    for (const grp of session.groups || []) {
-      if (isGenericStageTitle(grp.title)) continue;
-      const grpMembers = digests.filter(
-        (d) =>
-          session.cardLayouts[d.id]?.groupId === grp.id &&
-          !usedForArchive.has(d.id)
-      );
-      if (grpMembers.length < minClusterSize) continue;
-      if (usedForArchive.size + grpMembers.length >= digests.length) continue;
-
-      const movedMembers = grpMembers.filter((m) => !hubIds.has(m.id));
-      const symlinkedMembers = grpMembers.filter((m) => hubIds.has(m.id));
-      if (movedMembers.length === 0) continue;
-
-      movedMembers.forEach((m) => usedForArchive.add(m.id));
-
-      // Also detect any external source strongly linked to this topic to symlink inside
-      for (const src of digests) {
-        if (
-          (src.kind === "browser" || src.kind === "stacked-web") &&
-          !grpMembers.some((m) => m.id === src.id) &&
-          !symlinkedMembers.some((m) => m.id === src.id)
-        ) {
-          const hits = movedMembers.filter(
-            (m) => topicAffinity(m, src).score >= 0.14
-          ).length;
-          if (hits >= 1 && symlinkedMembers.length < 2) {
-            symlinkedMembers.push(src);
-          }
-        }
-      }
-
-      const clonedSources =
-        promptAsksClone
-          ? symlinkedMembers.filter(
-              (c) => c.kind === "browser" || c.kind === "stacked-web"
-            )
-          : [];
-      const finalSymlinks = promptAsksClone
-        ? symlinkedMembers.filter((c) => !clonedSources.includes(c))
-        : symlinkedMembers;
-
-      const { summary, outputs } = synthesizeTopicalArchive(
-        grp.title,
-        movedMembers,
-        finalSymlinks,
-        clonedSources,
-        session
-      );
-
-      archives.push({
-        title: grp.title,
-        summary,
-        outputs,
-        memberIds: movedMembers.map((m) => m.id),
-        symlinkMemberIds:
-          finalSymlinks.length > 0 ? finalSymlinks.map((s) => s.id) : undefined,
-        cloneSourceIds:
-          clonedSources.length > 0 ? clonedSources.map((s) => s.id) : undefined,
-        reason: `Bundles ${movedMembers.length} "${grp.title}" cards${
-          finalSymlinks.length
-            ? ` + ${finalSymlinks.length} symlinked reference${finalSymlinks.length === 1 ? "" : "s"}`
-            : ""
-        } into a topical summary archive`,
+    const distinctRanks = Array.from(new Set(colRank.values())).sort((a, b) => a - b);
+    for (const r of distinctRanks) {
+      const ids = rootIds.filter((id) => colRank.get(id) === r);
+      ids.sort((a, b) => {
+        const tA = archiveById.get(a)?.title || byId.get(a)?.title || a;
+        const tB = archiveById.get(b)?.title || byId.get(b)?.title || b;
+        return tA.localeCompare(tB);
       });
+      if (ids.length > 0) columns.push(ids);
     }
+  }
 
-    // Candidate 2: Cross-type topical clustering (pairs related notes + sources by domain topic)
-    const maxArchives = digests.length >= 16 ? 4 : digests.length >= 9 ? 3 : 2;
-    const minAffinity = mode === "archive-distill" ? 0.06 : 0.14;
+  // 2E. Build clean thematic section groups ONLY for non-archive root items
+  const groups: AiOrganizeGroupPlan[] = [];
+  if (capabilities.allowRegroup && remainingDigests.length >= 2) {
+    if (archives.length > 0) {
+      // Keep the Archive -> Archive -> Archive spine uncluttered; only wrap remaining root cards if multiple
+      groups.push({
+        title: "Root Workspace Cards",
+        color: "sage",
+        memberIds: remainingDigests.map((d) => d.id),
+      });
+    } else {
+      const stageNames = [
+        { title: "Primary Sources & Evidence", color: "sky" as CardColor },
+        { title: "Questions & Concept Links", color: "yellow" as CardColor },
+        { title: "Personal Synthesis", color: "sage" as CardColor },
+        { title: "Active Recall & Drills", color: "lavender" as CardColor },
+      ];
 
-    // Prefer seeding from notes first (since archives summarize research topics the user wrote notes about)
-    const seedOrder = [...digests].sort((a, b) => {
-      const aNote = a.kind === "note" ? 0 : 1;
-      const bNote = b.kind === "note" ? 0 : 1;
-      return aNote - bNote;
-    });
+      columns.forEach((colIds, colIdx) => {
+        if (colIds.length === 0) return;
+        const firstCard = byId.get(colIds[0]);
+        const fallbackMeta = stageNames[Math.min(colIdx, stageNames.length - 1)];
+        let title = fallbackMeta.title;
+        let color = fallbackMeta.color;
 
-    for (const seed of seedOrder) {
-      if (archives.length >= maxArchives) break;
-      if (usedForArchive.has(seed.id) || hubIds.has(seed.id)) continue;
-
-      const peers = digests
-        .filter((other) => other.id !== seed.id && !usedForArchive.has(other.id))
-        .map((other) => ({
-          other,
-          ...topicAffinity(seed, other),
-        }))
-        .filter((p) => p.score >= minAffinity)
-        .sort((a, b) => b.score - a.score);
-
-      if (peers.length === 0) continue;
-
-      const exclusivePeers: CardDigest[] = [];
-      const sharedRefPeers: CardDigest[] = [];
-
-      for (const p of peers) {
-        if (exclusivePeers.length + sharedRefPeers.length >= 5) break;
-        const cand = p.other;
-        // If this card is a hub source OR has strong links to cards outside this topic, symlink it instead of moving it!
-        const outsideLinks = Array.from(edgeNeighbors.get(cand.id) || []).filter(
-          (nid) =>
-            nid !== seed.id &&
-            !peers.slice(0, 4).some((x) => x.other.id === nid) &&
-            !usedForArchive.has(nid)
-        ).length;
-
-        if (hubIds.has(cand.id) || (outsideLinks >= 2 && (cand.kind === "browser" || cand.kind === "stacked-web"))) {
-          if (sharedRefPeers.length < 2) sharedRefPeers.push(cand);
-        } else {
-          exclusivePeers.push(cand);
+        if (colIds.every((id) => byId.get(id)?.kind === "flashcard")) {
+          title = "Active Recall & Flashcards";
+          color = "lavender";
+        } else if (colIds.every((id) => byId.get(id)?.kind === "note")) {
+          title = "Personal Synthesis & Arguments";
+          color = "sage";
+        } else if (colIds.every((id) => byId.get(id)?.kind === "goal")) {
+          title = "Research Goals & Sub-Questions";
+          color = "yellow";
+        } else if (colIdx === 0 && firstCard?.kind === "browser") {
+          title = "Primary Sources & Foundations";
+          color = "sky";
         }
-      }
 
-      const movedCluster = [seed, ...exclusivePeers];
-      const totalClusterCount = movedCluster.length + sharedRefPeers.length;
-      if (totalClusterCount < minClusterSize) continue;
-      // Keep at least 1 card on the main top-level canvas
-      if (usedForArchive.size + movedCluster.length >= digests.length) {
-        if (movedCluster.length > 2) {
-          movedCluster.pop();
-        } else {
-          continue;
-        }
-      }
-
-      // Also check if any already-archived or remaining source strongly matches this topic -> symlink it
-      if (sharedRefPeers.length === 0) {
-        const extraSource = digests
-          .filter(
-            (d) =>
-              (d.kind === "browser" || d.kind === "stacked-web") &&
-              !movedCluster.some((m) => m.id === d.id) &&
-              hubIds.has(d.id)
-          )
-          .map((d) => ({
-            d,
-            score: Math.max(...movedCluster.map((m) => topicAffinity(m, d).score)),
-          }))
-          .filter((x) => x.score >= 0.08)
-          .sort((a, b) => b.score - a.score)[0];
-        if (extraSource) sharedRefPeers.push(extraSource.d);
-      }
-
-      movedCluster.forEach((c) => usedForArchive.add(c.id));
-
-      const topicTitle = deriveTopicTitle(
-        [...movedCluster, ...sharedRefPeers],
-        docFreq,
-        digests.length,
-        caseDef.title
-      );
-
-      const clonedSources = promptAsksClone
-        ? sharedRefPeers.filter(
-            (c) => c.kind === "browser" || c.kind === "stacked-web"
-          )
-        : [];
-      const finalSymlinks = promptAsksClone
-        ? sharedRefPeers.filter((c) => !clonedSources.includes(c))
-        : sharedRefPeers;
-
-      const { summary, outputs } = synthesizeTopicalArchive(
-        topicTitle,
-        movedCluster,
-        finalSymlinks,
-        clonedSources,
-        session
-      );
-
-      const sharedTerms = Array.from(
-        new Set(peers.slice(0, 4).flatMap((p) => p.sharedTerms))
-      ).slice(0, 3);
-
-      archives.push({
-        title: topicTitle,
-        summary,
-        outputs,
-        memberIds: movedCluster.map((c) => c.id),
-        symlinkMemberIds:
-          finalSymlinks.length > 0 ? finalSymlinks.map((s) => s.id) : undefined,
-        cloneSourceIds:
-          clonedSources.length > 0 ? clonedSources.map((s) => s.id) : undefined,
-        reason: `Topical synthesis on ${topicTitle}${
-          sharedTerms.length > 0 ? ` (${sharedTerms.join(", ")})` : ""
-        } — ${movedCluster.length} card${movedCluster.length === 1 ? "" : "s"}${
-          finalSymlinks.length > 0
-            ? ` + ${finalSymlinks.length} symlinked`
-            : ""
-        }${
-          clonedSources.length > 0 ? ` + ${clonedSources.length} cloned source` : ""
-        }`,
+        groups.push({
+          title,
+          color,
+          memberIds: colIds,
+        });
       });
     }
   }
 
-  const stageSummaryLabels = groups.length
-    ? groups.map((g) => g.title).join(" → ")
-    : columns.map((_, i) => `Stage ${i + 1}`).join(" → ");
+  const stageSummaryLabels =
+    archives.length > 0
+      ? [
+          ...archiveMeta.map((a) => a.title),
+          ...(remainingDigests.length > 0
+            ? [`Root (${remainingDigests.length})`]
+            : []),
+        ].join(" → ")
+      : groups.length
+        ? groups.map((g) => g.title).join(" → ")
+        : columns.map((_, i) => `Stage ${i + 1}`).join(" → ");
 
   const customNote = instruction?.trim()
     ? ` Guided by: "${instruction.trim().slice(0, 90)}".`
     : "";
 
-  const archiveNote =
-    archives.length > 0
-      ? `, ${archives.length} archive folder${archives.length === 1 ? "" : "s"} proposed`
-      : "";
-
   const modeMeta = AI_ORGANIZE_MODES.find((m) => m.id === mode);
-  const summary = `[${modeMeta?.label || "Balanced"}] Read ${digests.length} cards and ${linksReadCount} web links. Structured your board left-to-right across ${columns.length} sequential reading tiers${
-    deleteEdges.length || moveEdges.length || createEdges.length || archives.length
-      ? ` (${deleteEdges.length} arrow${deleteEdges.length === 1 ? "" : "s"} removed, ${moveEdges.length} moved/updated, ${createEdges.length} added${archiveNote})`
-      : ""
-  }.${customNote}`;
+  const summary =
+    archives.length > 0
+      ? `[${modeMeta?.label || "Balanced"}] Phase 1: Sequentially archived ${archivedCardIds.size} cards into ${archives.length} topical summarization archive${archives.length === 1 ? "" : "s"} (${remainingDigests.length} card${remainingDigests.length === 1 ? "" : "s"} kept on root). Phase 2: Organized the post-archive canvas left-to-right${
+          capabilities.chainArchives && archives.length >= 2
+            ? " as an output-linked Archive → Archive chain"
+            : ""
+        }.${customNote}`
+      : `[${modeMeta?.label || "Balanced"}] Read ${digests.length} cards and ${linksReadCount} web links. Structured your board left-to-right across ${columns.length} sequential reading tiers${
+          deleteEdges.length || moveEdges.length || createEdges.length
+            ? ` (${deleteEdges.length} arrow${deleteEdges.length === 1 ? "" : "s"} removed, ${moveEdges.length} moved/updated, ${createEdges.length} added)`
+            : ""
+        }.${customNote}`;
 
   return {
     summary,
     readingFlow: stageSummaryLabels,
     engineLabel: "Semantic Board Analyzer (Offline)",
     mode,
+    chainArchives: capabilities.chainArchives && archives.length > 0,
     cardsReadCount: digests.length,
     linksReadCount,
     deleteEdges,
@@ -1437,34 +1658,37 @@ Granted capabilities:
 - Move/retarget/reverse/re-side/relabel arrows: ${capabilities.allowMoveEdges ? "ALLOWED" : "DISABLED (return empty moveEdges)"}
 - Add missing high-value semantic arrows: ${capabilities.allowCreateEdges ? "ALLOWED" : "DISABLED (return empty createEdges)"}
 - Regroup cards into clean pastel sections: ${capabilities.allowRegroup ? "ALLOWED" : "DISABLED (return empty groups)"}
-- Archive topical clusters into Summarization Archives (bundling all notes + sources about a SPECIFIC DOMAIN SUBTOPIC like "Bipolarity & Sleep" or "Genetics & Heritability", with a real 2-4 sentence synthesis summary and takeaway outputs): ${capabilities.allowArchive ? "ALLOWED" : "DISABLED (return empty archives)"}
+- Phase 1 Sequential Archiving (topical summarization folders): ${capabilities.allowArchive ? "ALLOWED" : "DISABLED (return empty archives)"}
+- Phase 2 Archive Chain (link Archive 1 → Archive 2 → Archive 3 via outputs left-to-right on the root canvas): ${capabilities.allowArchive && capabilities.chainArchives ? "ENABLED" : "DISABLED"}
 
-CRITICAL ARCHIVE RULES (when archives are allowed):
-1. An Archive is a TOPICAL SUMMARIZATION container — NEVER a generic card-type or workflow bucket!
-2. STRICTLY FORBIDDEN archive names: "Personal Synthesis", "Active Recall & Drills", "Primary Sources", "Questions & Concept Links", "Notes", "Sources", "Flashcards", "Unlinked". Always name archives after the concrete research topic they summarize (e.g., "Bipolarity & Sleep", "Kindling & Fronto-Limbic Model").
-3. Bundle mixed card types (the notes AND the sources used for that specific topic) together inside the archive.
-4. Write a genuine, substantive 2-4 sentence "summary" capturing the actual knowledge synthesized by those notes and sources (NOT boilerplate like "Consolidated 5 items").
-5. Use "symlinkMemberIds" for shared sources or cross-cutting notes that belong in this archive as a live reference while STAYING in their original location on the canvas (a card CAN appear in symlinkMemberIds of multiple archives!).
-6. Use "cloneSourceIds" ONLY for source IDs that should be independently cloned into the archive for separate annotation.
-7. Never put the same cardId in "memberIds" of more than one archive, and always keep at least 1 card outside archives on the main canvas.
+MANDATORY TWO-PHASE ALGORITHM (ALWAYS IN THIS EXACT ORDER):
+PHASE 1 — SEQUENTIAL ARCHIVING (FIRST, before any layout or root organization):
+1. Identify the first cohesive domain subtopic (e.g. "Bipolarity & Sleep") and create archive "plan-arch-1" bundling its notes + sources + a genuine 2-4 sentence "summary" + 2-4 takeaway "outputs".
+2. Next, from the REMAINING unarchived cards, try to form "plan-arch-2". Check if "plan-arch-2" depends on any output of "plan-arch-1" (list in "dependsOnArchiveIds") OR needs a raw source that "plan-arch-1" already took (clone that source via "cloneSourceIds").
+3. Repeat for "plan-arch-3", "plan-arch-4", etc. Any cards that do not belong in an archive stay on the root canvas.
+4. DO NOT SYMLINK ANYTHING. Never emit symlinkMemberIds.
+5. STRICTLY FORBIDDEN archive names: "Personal Synthesis", "Active Recall & Drills", "Primary Sources", "Questions & Concept Links", "Notes", "Sources", "Flashcards", "Unlinked". Always name archives after concrete domain subtopics.
+6. Never put the same cardId in "memberIds" of more than one archive.
 
-Rules:
-- ONLY reference exact card IDs and edgeIds from the provided board JSON.
-- Valid edge kinds: "PROVES", "SUPPORTS", "CONTRADICTS", "DERIVES", "CITES".
-- Valid handle sides: "left", "right", "top", "bottom", or a goal's exact "item-right-<id>" handle.
-- Valid section colors: "white", "sage", "lavender", "sky", "yellow", "rose".
-- Every card ID should appear once in "columns" (ordered left-to-right).
+PHASE 2 — ORGANIZE THE POST-ARCHIVE ROOT CANVAS (SECOND):
+1. The root canvas now contains ONLY the newly created archive IDs ("plan-arch-1", "plan-arch-2", ...) PLUS the unarchived root card IDs!
+2. Connect archives left-to-right via their outputs in "createEdges" using "source": "plan-arch-1", "target": "plan-arch-2", "sourceOutputIndex": 0 (matching the relevant output port), "targetHandle": "left", "kind": "DERIVES". When Archive Chain is ENABLED, chain Archive 1 → Archive 2 → Archive 3 cleanly left-to-right!
+3. In "columns", lay out ONLY the post-archive root items ("plan-arch-1", "plan-arch-2", ... and unarchived root card IDs) strictly left-to-right so archives flow cleanly side-by-side (e.g. [["plan-arch-1"], ["plan-arch-2"], ["plan-arch-3"], ["remaining-card-1"]]).
+4. Only reference exact card IDs, plan archive IDs ("plan-arch-1", ...), and edgeIds from the provided board JSON.
+5. Valid edge kinds: "PROVES", "SUPPORTS", "CONTRADICTS", "DERIVES", "CITES".
+6. Valid handle sides: "left", "right", "top", "bottom", or a goal's exact "item-right-<id>" handle.
+7. Valid section colors: "white", "sage", "lavender", "sky", "yellow", "rose".
 
 Respond ONLY with valid JSON matching this exact schema:
 {
-  "summary": "<2-3 crisp sentences explaining your organization>",
-  "readingFlow": "<Stage 1 → Stage 2 → Stage 3>",
+  "summary": "<2-3 crisp sentences explaining Phase 1 archiving and Phase 2 root organization>",
+  "readingFlow": "<Archive 1 → Archive 2 → Archive 3 → Root>",
+  "archives": [{ "id": "plan-arch-1", "title": "<concrete domain subtopic name>", "summary": "<2-4 sentence substantive synthesis>", "outputs": ["<key takeaway 1>", "<key takeaway 2>"], "memberIds": ["<cardId1>", "<cardId2>"], "cloneSourceIds": ["<optional source cardId from an earlier archive>"], "dependsOnArchiveIds": ["<optional earlier plan-arch-id>"], "reason": "<short topical rationale>" }],
   "deleteEdges": [{ "edgeId": "<existing edgeId>", "reason": "<short reason>" }],
   "moveEdges": [{ "edgeId": "<existing edgeId>", "source": "<optional new sourceId>", "target": "<optional new targetId>", "sourceHandle": "<optional handle>", "targetHandle": "<optional handle>", "kind": "<optional kind>", "label": "<optional new label>", "reason": "<short reason>" }],
-  "createEdges": [{ "source": "<cardId>", "target": "<cardId>", "sourceHandle": "right", "targetHandle": "left", "kind": "SUPPORTS", "label": "<2-4 word verb>", "reason": "<short reason>" }],
-  "groups": [{ "title": "<section name>", "color": "sky", "memberIds": ["<cardId>"] }],
-  "archives": [{ "title": "<concrete domain subtopic name>", "summary": "<2-4 sentence substantive synthesis of what these notes & sources establish>", "outputs": ["<key takeaway 1>", "<key takeaway 2>"], "memberIds": ["<cardId1>", "<cardId2>"], "symlinkMemberIds": ["<optional shared source/note cardId>"], "cloneSourceIds": ["<optional source cardId to clone>"], "reason": "<short topical rationale>" }],
-  "columns": [["<leftmost cardId>"], ["<middle cardId>"], ["<rightmost cardId>"]]
+  "createEdges": [{ "source": "<plan-arch-1 or cardId>", "target": "<plan-arch-2 or cardId>", "sourceOutputIndex": 0, "sourceHandle": "right", "targetHandle": "left", "kind": "DERIVES", "label": "<2-4 word verb>", "reason": "<short reason>" }],
+  "groups": [{ "title": "<section name>", "color": "sky", "memberIds": ["<unarchived cardId>"] }],
+  "columns": [["plan-arch-1"], ["plan-arch-2"], ["<remaining root cardId>"]]
 }`;
 
     const prompt = `THESIS QUESTION: ${caseDef.thesisQuestion}
@@ -1508,6 +1732,81 @@ Return ONLY the JSON organization plan.`;
           "rose",
         ]);
 
+        // Phase 1 parsing FIRST: sequential archives (zero symlinks!)
+        const seenArchiveCardIds = new Set<string>();
+        const sourceCardIds = new Set(session.sources.map((s) => s.id));
+        const digestById = new Map(digests.map((d) => [d.id, d]));
+        const docFreq = new Map<string, number>();
+        for (const d of digests) {
+          for (const term of d.tokens) {
+            docFreq.set(term, (docFreq.get(term) || 0) + 1);
+          }
+        }
+        const planArchIdSet = new Set<string>();
+        const cleanArchives: AiOrganizeArchivePlan[] = capabilities.allowArchive
+          ? (parsed.archives || [])
+              .map((a, idx): AiOrganizeArchivePlan | null => {
+                const members = (a?.memberIds || []).filter(
+                  (id) => validCardIds.has(id) && !seenArchiveCardIds.has(id)
+                );
+                const memberSet = new Set(members);
+                const clones = Array.isArray(a?.cloneSourceIds)
+                  ? a.cloneSourceIds.filter(
+                      (id) => sourceCardIds.has(id) && !memberSet.has(id)
+                    )
+                  : [];
+                if (members.length === 0 || members.length + clones.length < 2) {
+                  return null;
+                }
+                members.forEach((id) => seenArchiveCardIds.add(id));
+                const planId =
+                  typeof a.id === "string" && a.id.trim().length > 0 && !validCardIds.has(a.id)
+                    ? a.id.trim()
+                    : `plan-arch-${idx + 1}`;
+                const deps = Array.isArray(a?.dependsOnArchiveIds)
+                  ? a.dependsOnArchiveIds.filter((did) => planArchIdSet.has(did))
+                  : [];
+                planArchIdSet.add(planId);
+                const rawTitle = (a.title || "").trim();
+                const allMemberDigests = [...members, ...clones]
+                  .map((id) => digestById.get(id))
+                  .filter((d): d is CardDigest => Boolean(d));
+                const safeTitle =
+                  rawTitle && !isGenericStageTitle(rawTitle)
+                    ? rawTitle.slice(0, 56)
+                    : deriveTopicTitle(
+                        allMemberDigests,
+                        docFreq,
+                        digests.length,
+                        caseDef.title
+                      );
+                return {
+                  id: planId,
+                  title: safeTitle,
+                  summary: (a.summary || "").slice(0, 900),
+                  outputs: Array.isArray(a.outputs)
+                    ? a.outputs
+                        .filter((o): o is string => typeof o === "string" && o.trim().length > 0)
+                        .slice(0, 5)
+                    : ["Key synthesis"],
+                  memberIds: members,
+                  cloneSourceIds: clones.length > 0 ? clones : undefined,
+                  dependsOnArchiveIds: deps.length > 0 ? deps : undefined,
+                  reason: (a.reason || `Topical synthesis archive for ${safeTitle}`).slice(0, 220),
+                };
+              })
+              .filter((x): x is AiOrganizeArchivePlan => Boolean(x))
+          : [];
+
+        // Post-archive root IDs = newly created plan archive IDs + remaining unarchived card IDs
+        const remainingRootIds = digests
+          .map((d) => d.id)
+          .filter((id) => !seenArchiveCardIds.has(id));
+        const validPostArchiveIds = new Set<string>([
+          ...planArchIdSet,
+          ...remainingRootIds,
+        ]);
+
         const cleanDeletes: AiOrganizeEdgeDelete[] = capabilities.allowDeleteEdges
           ? (parsed.deleteEdges || []).filter(
               (d) => d && typeof d.edgeId === "string" && validEdgeIds.has(d.edgeId)
@@ -1526,33 +1825,66 @@ Return ONLY the JSON organization plan.`;
               .map((m) => ({
                 ...m,
                 source:
-                  m.source && validCardIds.has(m.source) ? m.source : undefined,
+                  m.source && validPostArchiveIds.has(m.source) ? m.source : undefined,
                 target:
-                  m.target && validCardIds.has(m.target) ? m.target : undefined,
+                  m.target && validPostArchiveIds.has(m.target) ? m.target : undefined,
                 kind:
                   m.kind && validKinds.has(m.kind) ? m.kind : undefined,
               }))
           : [];
 
-        const cleanCreates: AiOrganizeEdgeCreate[] = capabilities.allowCreateEdges
-          ? (parsed.createEdges || [])
-              .filter(
-                (c) =>
-                  c &&
-                  validCardIds.has(c.source) &&
-                  validCardIds.has(c.target) &&
-                  c.source !== c.target
-              )
-              .map((c) => ({
-                source: c.source,
-                target: c.target,
-                sourceHandle: c.sourceHandle,
-                targetHandle: c.targetHandle,
-                kind: validKinds.has(c.kind) ? c.kind : "SUPPORTS",
-                label: (c.label || "relates").slice(0, 42),
-                reason: c.reason || "Semantic link discovered by AI",
-              }))
-          : [];
+        const cleanCreates: AiOrganizeEdgeCreate[] =
+          capabilities.allowCreateEdges || capabilities.chainArchives
+            ? (parsed.createEdges || [])
+                .filter(
+                  (c) =>
+                    c &&
+                    validPostArchiveIds.has(c.source) &&
+                    validPostArchiveIds.has(c.target) &&
+                    c.source !== c.target
+                )
+                .map((c) => ({
+                  source: c.source,
+                  target: c.target,
+                  sourceHandle: c.sourceHandle,
+                  targetHandle: c.targetHandle,
+                  sourceOutputIndex:
+                    typeof c.sourceOutputIndex === "number"
+                      ? c.sourceOutputIndex
+                      : undefined,
+                  sourceOutputLabel:
+                    typeof c.sourceOutputLabel === "string"
+                      ? c.sourceOutputLabel
+                      : undefined,
+                  kind: validKinds.has(c.kind) ? c.kind : "DERIVES",
+                  label: (c.label || "feeds").slice(0, 42),
+                  reason: c.reason || "Semantic link discovered by AI",
+                }))
+            : [];
+
+        // If chainArchives is enabled and LLM didn't chain consecutive archives, connect them cleanly
+        if (capabilities.chainArchives && cleanArchives.length >= 2) {
+          for (let i = 1; i < cleanArchives.length; i++) {
+            const prev = cleanArchives[i - 1];
+            const cur = cleanArchives[i];
+            if (!prev.id || !cur.id) continue;
+            const hasIncomingFromEarlier = cleanCreates.some(
+              (c) => planArchIdSet.has(c.source) && c.target === cur.id
+            );
+            if (!hasIncomingFromEarlier) {
+              cleanCreates.push({
+                source: prev.id,
+                target: cur.id,
+                sourceOutputIndex: 0,
+                sourceOutputLabel: prev.outputs[0],
+                targetHandle: "left",
+                kind: "DERIVES",
+                label: `feeds ${(prev.outputs[0] || prev.title).slice(0, 26)}`,
+                reason: `Chained "${prev.title}" → "${cur.title}" in archive progression`,
+              });
+            }
+          }
+        }
 
         const cleanGroups: AiOrganizeGroupPlan[] = capabilities.allowRegroup
           ? (parsed.groups || [])
@@ -1560,74 +1892,11 @@ Return ONLY the JSON organization plan.`;
                 id: g.id,
                 title: (g.title || "Section").slice(0, 48),
                 color: validColors.has(g.color) ? g.color : ("sky" as CardColor),
-                memberIds: (g.memberIds || []).filter((id) =>
-                  validCardIds.has(id)
+                memberIds: (g.memberIds || []).filter(
+                  (id) => validPostArchiveIds.has(id) && !planArchIdSet.has(id)
                 ),
               }))
               .filter((g) => g.memberIds.length > 0)
-          : [];
-
-        const seenArchiveCardIds = new Set<string>();
-        const sourceCardIds = new Set(session.sources.map((s) => s.id));
-        const digestById = new Map(digests.map((d) => [d.id, d]));
-        const docFreq = new Map<string, number>();
-        for (const d of digests) {
-          for (const term of d.tokens) {
-            docFreq.set(term, (docFreq.get(term) || 0) + 1);
-          }
-        }
-        const cleanArchives: AiOrganizeArchivePlan[] = capabilities.allowArchive
-          ? (parsed.archives || [])
-              .map((a): AiOrganizeArchivePlan | null => {
-                const members = (a?.memberIds || []).filter(
-                  (id) => validCardIds.has(id) && !seenArchiveCardIds.has(id)
-                );
-                const memberSet = new Set(members);
-                const symlinks = Array.isArray(a?.symlinkMemberIds)
-                  ? a.symlinkMemberIds.filter(
-                      (id) => validCardIds.has(id) && !memberSet.has(id)
-                    )
-                  : [];
-                const clones = Array.isArray(a?.cloneSourceIds)
-                  ? a.cloneSourceIds.filter(
-                      (id) =>
-                        sourceCardIds.has(id) &&
-                        !memberSet.has(id) &&
-                        !symlinks.includes(id)
-                    )
-                  : [];
-                if (members.length === 0 || members.length + symlinks.length + clones.length < 2) {
-                  return null;
-                }
-                members.forEach((id) => seenArchiveCardIds.add(id));
-                const rawTitle = (a.title || "").trim();
-                const allMemberDigests = [...members, ...symlinks, ...clones]
-                  .map((id) => digestById.get(id))
-                  .filter((d): d is CardDigest => Boolean(d));
-                const safeTitle =
-                  rawTitle && !isGenericStageTitle(rawTitle)
-                    ? rawTitle.slice(0, 56)
-                    : deriveTopicTitle(
-                        allMemberDigests,
-                        docFreq,
-                        digests.length,
-                        caseDef.title
-                      );
-                return {
-                  title: safeTitle,
-                  summary: (a.summary || "").slice(0, 900),
-                  outputs: Array.isArray(a.outputs)
-                    ? a.outputs
-                        .filter((o): o is string => typeof o === "string" && o.trim().length > 0)
-                        .slice(0, 5)
-                    : ["Key synthesis"],
-                  memberIds: members,
-                  symlinkMemberIds: symlinks.length > 0 ? symlinks : undefined,
-                  cloneSourceIds: clones.length > 0 ? clones : undefined,
-                  reason: (a.reason || `Topical synthesis archive for ${safeTitle}`).slice(0, 220),
-                };
-              })
-              .filter((x): x is AiOrganizeArchivePlan => Boolean(x))
           : [];
 
         const seenInCols = new Set<string>();
@@ -1635,17 +1904,24 @@ Return ONLY the JSON organization plan.`;
         for (const col of parsed.columns) {
           if (!Array.isArray(col)) continue;
           const ids = col.filter(
-            (id) => validCardIds.has(id) && !seenInCols.has(id)
+            (id) => validPostArchiveIds.has(id) && !seenInCols.has(id)
           );
           if (ids.length > 0) {
             ids.forEach((id) => seenInCols.add(id));
             cleanCols.push(ids);
           }
         }
-        const remaining = digests
-          .map((d) => d.id)
-          .filter((id) => !seenInCols.has(id));
-        if (remaining.length > 0) cleanCols.push(remaining);
+        // Ensure every created archive and remaining root card is placed cleanly in columns!
+        for (const arch of cleanArchives) {
+          if (arch.id && !seenInCols.has(arch.id)) {
+            seenInCols.add(arch.id);
+            cleanCols.push([arch.id]);
+          }
+        }
+        const remainingUnplaced = remainingRootIds.filter(
+          (id) => !seenInCols.has(id)
+        );
+        if (remainingUnplaced.length > 0) cleanCols.push(remainingUnplaced);
 
         return {
           summary:
@@ -1656,6 +1932,7 @@ Return ONLY the JSON organization plan.`;
             cleanCols.map((_, i) => `Stage ${i + 1}`).join(" → "),
           engineLabel: active.label,
           mode,
+          chainArchives: capabilities.chainArchives && cleanArchives.length > 0,
           cardsReadCount: digests.length,
           linksReadCount,
           deleteEdges: cleanDeletes,

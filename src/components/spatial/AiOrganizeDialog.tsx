@@ -84,6 +84,7 @@ function AiOrganizeDialogBody({ onApplied }: AiOrganizeDialogProps) {
       allowArchive:
         meta?.preset.allowArchive ??
         (appSettings.aiOrganizeAllowArchiveByDefault !== false),
+      chainArchives: meta?.preset.chainArchives ?? true,
     };
   });
 
@@ -129,8 +130,13 @@ function AiOrganizeDialogBody({ onApplied }: AiOrganizeDialogProps) {
     for (const n of session.notes) map.set(n.id, n.title);
     for (const g of session.goals || []) map.set(g.id, g.title);
     for (const f of session.flashcards || []) map.set(f.id, f.title);
+    if (plan?.archives) {
+      for (const a of plan.archives) {
+        if (a.id) map.set(a.id, `📦 ${a.title}`);
+      }
+    }
     return map;
-  }, [session.sources, session.notes, session.goals, session.flashcards]);
+  }, [session.sources, session.notes, session.goals, session.flashcards, plan?.archives]);
 
   const edgeById = useMemo(
     () => new Map(session.edges.map((e) => [e.id, e])),
@@ -385,6 +391,14 @@ function AiOrganizeDialogBody({ onApplied }: AiOrganizeDialogProps) {
               label="Summarize into archives"
               onClick={() => toggleCap("allowArchive")}
             />
+            {capabilities.allowArchive && (
+              <CapToggle
+                active={capabilities.chainArchives}
+                icon={<ArrowRight className="h-3 w-3" />}
+                label="Archive → Archive chain"
+                onClick={() => toggleCap("chainArchives")}
+              />
+            )}
           </div>
 
           {hasPrepend && (
@@ -491,7 +505,104 @@ function AiOrganizeDialogBody({ onApplied }: AiOrganizeDialogProps) {
                 </div>
               </div>
 
-              {/* 1. Arrow Deletions */}
+              {/* PHASE 1: Sequential Topical Summarization Archives (FIRST!) */}
+              {plan.archives && plan.archives.length > 0 && (
+                <div className="space-y-1.5" data-testid="ai-organize-archives-list">
+                  <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-amber-800">
+                    <Archive className="h-3 w-3" />
+                    Phase 1 · Topical Summarization Archives ({approvedArchiveCount}/
+                    {plan.archives.length})
+                  </h3>
+                  {plan.archives.map((arch, idx) => {
+                    const checked = !disabledArchiveIdxs.has(idx);
+                    const memberNames = arch.memberIds
+                      .map((id) => titleById.get(id) || id)
+                      .join(", ");
+                    const cloneNames = (arch.cloneSourceIds || [])
+                      .map((id) => titleById.get(id) || id);
+                    const depNames = (arch.dependsOnArchiveIds || [])
+                      .map((id) => titleById.get(id) || id);
+                    const countParts = [
+                      `${arch.memberIds.length} archived`,
+                      ...(cloneNames.length > 0 ? [`+${cloneNames.length} cloned`] : []),
+                    ];
+                    return (
+                      <button
+                        key={`${arch.title}-${idx}`}
+                        type="button"
+                        role="checkbox"
+                        aria-checked={checked}
+                        data-testid={`ai-archive-proposal-${idx}`}
+                        onClick={() =>
+                          toggleSetItem(setDisabledArchiveIdxs, idx)
+                        }
+                        className={cn(
+                          "flex w-full items-start gap-2.5 rounded-lg border border-amber-200/80 bg-amber-50/45 px-2.5 py-2 text-left transition-opacity",
+                          !checked && "opacity-45"
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors",
+                            checked
+                              ? "border-zinc-900 bg-zinc-900 text-white"
+                              : "border-zinc-300 bg-white"
+                          )}
+                        >
+                          {checked && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                        </span>
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <p className="truncate text-xs font-semibold text-zinc-900">
+                              #{idx + 1} · {arch.title}
+                            </p>
+                            <span className="font-mono text-[10px] text-amber-800">
+                              {countParts.join(" · ")}
+                            </span>
+                          </div>
+                          {arch.summary && (
+                            <p className="rounded-md border border-amber-200/60 bg-white/80 px-2 py-1.5 text-[11px] leading-relaxed text-zinc-700">
+                              {arch.summary}
+                            </p>
+                          )}
+                          <div className="space-y-0.5 text-[10.5px] text-zinc-500">
+                            <p>
+                              <span className="font-medium text-zinc-700">Bundled:</span>{" "}
+                              {memberNames}
+                            </p>
+                            {depNames.length > 0 && (
+                              <p className="flex items-start gap-1 text-emerald-700">
+                                <Link2 className="mt-0.5 h-3 w-3 shrink-0" />
+                                <span>
+                                  <span className="font-medium">Builds on earlier archive:</span>{" "}
+                                  {depNames.join(", ")}
+                                </span>
+                              </p>
+                            )}
+                            {cloneNames.length > 0 && (
+                              <p className="flex items-start gap-1 text-sky-700">
+                                <Copy className="mt-0.5 h-3 w-3 shrink-0" />
+                                <span>
+                                  <span className="font-medium">Cloned from earlier archive:</span>{" "}
+                                  {cloneNames.join(", ")}
+                                </span>
+                              </p>
+                            )}
+                            {arch.outputs.length > 0 && (
+                              <p>
+                                <span className="font-medium text-zinc-700">Outputs:</span>{" "}
+                                {arch.outputs.join(" · ")}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* PHASE 2: Arrow Deletions */}
               {plan.deleteEdges.length > 0 && (
                 <div className="space-y-1.5">
                   <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-rose-700">
@@ -555,13 +666,15 @@ function AiOrganizeDialogBody({ onApplied }: AiOrganizeDialogProps) {
                 </div>
               )}
 
-              {/* 3. New Semantic Arrows */}
+              {/* 3. New Semantic & Archive Output Arrows */}
               {plan.createEdges.length > 0 && (
                 <div className="space-y-1.5">
                   <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-emerald-700">
                     <Plus className="h-3 w-3" />
-                    Add Semantic Arrows ({approvedCreateCount}/
-                    {plan.createEdges.length})
+                    {plan.archives && plan.archives.length > 0
+                      ? "Phase 2 · Archive Chain & Semantic Arrows"
+                      : "Add Semantic Arrows"}{" "}
+                    ({approvedCreateCount}/{plan.createEdges.length})
                   </h3>
                   {plan.createEdges.map((cr, idx) => {
                     const checked = !disabledCreateIdxs.has(idx);
@@ -583,115 +696,23 @@ function AiOrganizeDialogBody({ onApplied }: AiOrganizeDialogProps) {
                 </div>
               )}
 
-              {/* 3B. Proposed Topical Summarization Archives */}
-              {plan.archives && plan.archives.length > 0 && (
-                <div className="space-y-1.5" data-testid="ai-organize-archives-list">
-                  <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-amber-800">
-                    <Archive className="h-3 w-3" />
-                    Topical Summarization Archives ({approvedArchiveCount}/
-                    {plan.archives.length})
-                  </h3>
-                  {plan.archives.map((arch, idx) => {
-                    const checked = !disabledArchiveIdxs.has(idx);
-                    const memberNames = arch.memberIds
-                      .map((id) => titleById.get(id) || id)
-                      .join(", ");
-                    const symlinkNames = (arch.symlinkMemberIds || [])
-                      .map((id) => titleById.get(id) || id);
-                    const cloneNames = (arch.cloneSourceIds || [])
-                      .map((id) => titleById.get(id) || id);
-                    const countParts = [
-                      `${arch.memberIds.length} archived`,
-                      ...(symlinkNames.length > 0 ? [`+${symlinkNames.length} symlinked`] : []),
-                      ...(cloneNames.length > 0 ? [`+${cloneNames.length} cloned`] : []),
-                    ];
-                    return (
-                      <button
-                        key={`${arch.title}-${idx}`}
-                        type="button"
-                        role="checkbox"
-                        aria-checked={checked}
-                        data-testid={`ai-archive-proposal-${idx}`}
-                        onClick={() =>
-                          toggleSetItem(setDisabledArchiveIdxs, idx)
-                        }
-                        className={cn(
-                          "flex w-full items-start gap-2.5 rounded-lg border border-amber-200/80 bg-amber-50/45 px-2.5 py-2 text-left transition-opacity",
-                          !checked && "opacity-45"
-                        )}
-                      >
-                        <span
-                          className={cn(
-                            "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors",
-                            checked
-                              ? "border-zinc-900 bg-zinc-900 text-white"
-                              : "border-zinc-300 bg-white"
-                          )}
-                        >
-                          {checked && <Check className="h-2.5 w-2.5 stroke-[3]" />}
-                        </span>
-                        <div className="min-w-0 flex-1 space-y-1.5">
-                          <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <p className="truncate text-xs font-semibold text-zinc-900">
-                              {arch.title}
-                            </p>
-                            <span className="font-mono text-[10px] text-amber-800">
-                              {countParts.join(" · ")}
-                            </span>
-                          </div>
-                          {arch.summary && (
-                            <p className="rounded-md border border-amber-200/60 bg-white/80 px-2 py-1.5 text-[11px] leading-relaxed text-zinc-700">
-                              {arch.summary}
-                            </p>
-                          )}
-                          <div className="space-y-0.5 text-[10.5px] text-zinc-500">
-                            <p>
-                              <span className="font-medium text-zinc-700">Bundled:</span>{" "}
-                              {memberNames}
-                            </p>
-                            {symlinkNames.length > 0 && (
-                              <p className="flex items-start gap-1 text-indigo-700">
-                                <Link2 className="mt-0.5 h-3 w-3 shrink-0" />
-                                <span>
-                                  <span className="font-medium">Symlinked (kept on canvas):</span>{" "}
-                                  {symlinkNames.join(", ")}
-                                </span>
-                              </p>
-                            )}
-                            {cloneNames.length > 0 && (
-                              <p className="flex items-start gap-1 text-sky-700">
-                                <Copy className="mt-0.5 h-3 w-3 shrink-0" />
-                                <span>
-                                  <span className="font-medium">Cloned sources:</span>{" "}
-                                  {cloneNames.join(", ")}
-                                </span>
-                              </p>
-                            )}
-                            {arch.outputs.length > 0 && (
-                              <p>
-                                <span className="font-medium text-zinc-700">Outputs:</span>{" "}
-                                {arch.outputs.join(" · ")}
-                              </p>
-                            )}
-                          </div>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* 4. Layout & Section Toggles */}
+              {/* 4. Post-Archive Layout & Section Toggles */}
               <div className="space-y-1.5">
                 <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-zinc-600">
                   <Layers className="h-3 w-3" />
-                  Spatial Structure
+                  {plan.archives && plan.archives.length > 0
+                    ? "Phase 2 · Post-Archive Root Layout"
+                    : "Spatial Structure"}
                 </h3>
                 <PlanCheckRow
                   checked={applyLayout}
                   tone="zinc"
                   onToggle={() => setApplyLayout((v) => !v)}
-                  title={`Arrange ${plan.cardsReadCount} cards across ${plan.columns.length} L→R reading columns`}
+                  title={
+                    plan.archives && plan.archives.length > 0
+                      ? `Arrange ${plan.columns.reduce((acc, c) => acc + c.length, 0)} post-archive root items across ${plan.columns.length} L→R columns`
+                      : `Arrange ${plan.cardsReadCount} cards across ${plan.columns.length} L→R reading columns`
+                  }
                   subtitle={plan.readingFlow}
                 />
                 {plan.groups.length > 0 && (

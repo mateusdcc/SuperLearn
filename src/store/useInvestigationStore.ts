@@ -4938,8 +4938,6 @@ export const useInvestigationStore = create<InvestigationStore>()(
               ...(session.symlinks || []).map((sy) => sy.id),
             ].filter((id) => visibleIds.has(id));
             const validCardIds = new Set(allIds);
-            const isCanvasEdge = ({ source, target }: EvidenceEdge) =>
-              validCardIds.has(source) && validCardIds.has(target);
             const isCanvasGroup = (group: CanvasGroup) => (group.archiveId ?? null) === archiveId;
             const validHandles = new Set(["left", "right", "top", "bottom"]);
             const isValidHandle = (h?: string) =>
@@ -4947,34 +4945,319 @@ export const useInvestigationStore = create<InvestigationStore>()(
                 h &&
                   (validHandles.has(h) ||
                     h.startsWith("item-left-") ||
-                    h.startsWith("item-right-"))
+                    h.startsWith("item-right-") ||
+                    h.startsWith("out-right-") ||
+                    h.startsWith("out-left-"))
               );
 
-            // 1. Delete AI-selected arrows
-            const deleteSet = new Set(plan.deleteEdges.map((d) => d.edgeId));
-            let nextEdges: EvidenceEdge[] = [];
-            for (const edge of session.edges) {
-              if (isCanvasEdge(edge) && deleteSet.has(edge.id)) {
-                result.deletedEdges++;
-              } else {
-                nextEdges.push(edge);
+            // Capture original absolute positions of all visible cards before Phase 1
+            const origAbsLayouts: Record<string, CanvasCardLayout> = {};
+            for (const id of allIds) {
+              const base = session.cardLayouts[id] || {
+                x: 100,
+                y: 100,
+                width: 340,
+                height: 280,
+                color: "white" as CardColor,
+              };
+              const abs = getAbsolutePos(id, session.cardLayouts, session.groups);
+              origAbsLayouts[id] = { ...base, x: abs.x, y: abs.y };
+            }
+
+            let nextEdges: EvidenceEdge[] = [...session.edges];
+            let nextArchives: ArchiveNodeModel[] = [...(session.archives || [])];
+            const nextSources: EvidenceSource[] = [...session.sources];
+            const nextLayouts: Record<string, CanvasCardLayout> = {
+              ...session.cardLayouts,
+            };
+
+            // =================================================================
+            // PHASE 1: SEQUENTIAL ARCHIVE FIRST (Archive 1 -> Archive 2 -> ...)
+            // Never symlinks anything. Clones sources only when requested.
+            // =================================================================
+            const archivedMemberIds = new Set<string>();
+            const createdArchiveIds: string[] = [];
+            const planArchMap = new Map<
+              string,
+              { id: string; outputs: ArchiveOutputPort[] }
+            >();
+            const sourceMap = new Map(session.sources.map((s) => [s.id, s]));
+
+            if (
+              applyArchives &&
+              Array.isArray(plan.archives) &&
+              plan.archives.length > 0
+            ) {
+              const now = new Date().toISOString();
+              for (let idx = 0; idx < plan.archives.length; idx++) {
+                const archPlan = plan.archives[idx];
+                const members = (archPlan.memberIds || []).filter(
+                  (id) => validCardIds.has(id) && !archivedMemberIds.has(id)
+                );
+                const memberSet = new Set(members);
+                const cloneSrcIds = (archPlan.cloneSourceIds || []).filter(
+                  (id) =>
+                    validCardIds.has(id) &&
+                    !memberSet.has(id) &&
+                    sourceMap.has(id)
+                );
+
+                const totalContained = members.length + cloneSrcIds.length;
+                if (totalContained < 2 || members.length === 0) continue;
+
+                const savedCards: Record<string, CanvasCardLayout> = {};
+                for (const mid of members) {
+                  archivedMemberIds.add(mid);
+                  const orig = origAbsLayouts[mid];
+                  if (orig) savedCards[mid] = { ...orig, groupId: undefined };
+                }
+
+                // Clone any sources needed from an earlier archive (zero symlinks!)
+                const clonedMemberIds: string[] = [];
+                for (const srcId of cloneSrcIds) {
+                  const orig = sourceMap.get(srcId);
+                  if (!orig) continue;
+                  const cloned: EvidenceSource = {
+                    ...JSON.parse(JSON.stringify(orig)),
+                    id: uid("src"),
+                    clippedAt: now,
+                  };
+                  nextSources.push(cloned);
+                  clonedMemberIds.push(cloned.id);
+                }
+
+                const archiveMemberIds = [...members, ...clonedMemberIds];
+
+                // Arrange the inside of this archive neatly: sources on the left, notes/other on the right
+                const innerSources: string[] = [];
+                const innerOthers: string[] = [];
+                for (const mid of archiveMemberIds) {
+                  if (sourceMap.has(mid) || clonedMemberIds.includes(mid)) {
+                    innerSources.push(mid);
+                  } else {
+                    innerOthers.push(mid);
+                  }
+                }
+                let srcY = 64;
+                for (const sid of innerSources) {
+                  const base = origAbsLayouts[sid] || {
+                    x: 64,
+                    y: srcY,
+                    width: 400,
+                    height: 360,
+                    color: "white" as CardColor,
+                  };
+                  nextLayouts[sid] = {
+                    ...base,
+                    groupId: undefined,
+                    x: 64,
+                    y: srcY,
+                    manuallyMoved: false,
+                  };
+                  srcY += (base.collapsed ? 86 : base.height) + 42;
+                }
+                let othY = 64;
+                const rightColX = innerSources.length > 0 ? 540 : 64;
+                for (const oid of innerOthers) {
+                  const base = origAbsLayouts[oid] || {
+                    x: rightColX,
+                    y: othY,
+                    width: 340,
+                    height: 280,
+                    color: "sage" as CardColor,
+                  };
+                  nextLayouts[oid] = {
+                    ...base,
+                    groupId: undefined,
+                    x: rightColX,
+                    y: othY,
+                    manuallyMoved: false,
+                  };
+                  othY += (base.collapsed ? 86 : base.height) + 42;
+                }
+
+                const newArchId = uid("arch");
+                const outputs: ArchiveOutputPort[] = (
+                  archPlan.outputs && archPlan.outputs.length > 0
+                    ? archPlan.outputs
+                    : ["Key synthesis"]
+                )
+                  .slice(0, 5)
+                  .map((label) => ({
+                    id: uid("out"),
+                    label: label.trim().slice(0, 48) || "Key takeaway",
+                  }));
+
+                const cleanSummary = (archPlan.summary || archPlan.reason || "")
+                  .trim()
+                  .slice(0, 1200);
+                const summaryHtml = cleanSummary
+                  ? `<p>${escapeHtml(cleanSummary)}</p>`
+                  : `<p>Summary of ${escapeHtml(archPlan.title || "topic")} (${archiveMemberIds.length} items).</p>`;
+
+                const boundaryEdges = nextEdges.filter(
+                  (e) =>
+                    (memberSet.has(e.source) && !memberSet.has(e.target)) ||
+                    (!memberSet.has(e.source) && memberSet.has(e.target))
+                );
+
+                const newArch: ArchiveNodeModel = {
+                  id: newArchId,
+                  title: (archPlan.title || "Archived Topic").trim().slice(0, 56),
+                  html: summaryHtml,
+                  plainText:
+                    cleanSummary ||
+                    `Summary of ${archPlan.title || "topic"} (${archiveMemberIds.length} items).`,
+                  outputs,
+                  showInheritedOutputs: true,
+                  memberIds: archiveMemberIds,
+                  parentArchiveId: archiveId,
+                  subgoals: [],
+                  metadata: {
+                    description: cleanSummary,
+                    tags: ["ai-archived"],
+                    properties: [],
+                  },
+                  originalLayout: {
+                    cards: savedCards,
+                    groups: [],
+                    connections: boundaryEdges,
+                  },
+                  createdAt: now,
+                  updatedAt: now,
+                };
+
+                const archHeight = Math.max(260, 220 + outputs.length * 34);
+                const archLayout: CanvasCardLayout = {
+                  x: 64 + createdArchiveIds.length * 520,
+                  y: 88,
+                  width: 380,
+                  height: archHeight,
+                  color: "white",
+                  manuallyMoved: false,
+                };
+                nextLayouts[newArchId] = archLayout;
+                origAbsLayouts[newArchId] = archLayout;
+
+                // Rewire boundary edges to the newly created archive node
+                const rewiredEdges: EvidenceEdge[] = [];
+                const seenBoundaryPairs = new Set<string>();
+                for (const e of nextEdges) {
+                  const srcIn = memberSet.has(e.source);
+                  const tgtIn = memberSet.has(e.target);
+                  if (srcIn && !tgtIn) {
+                    const key = `${newArchId}->${e.target}`;
+                    if (newArchId !== e.target && !seenBoundaryPairs.has(key)) {
+                      seenBoundaryPairs.add(key);
+                      rewiredEdges.push({
+                        ...e,
+                        source: newArchId,
+                        sourceHandle: outputs[0]
+                          ? `out-right-${outputs[0].id}`
+                          : "right",
+                        manualHandles: false,
+                      });
+                    }
+                  } else if (!srcIn && tgtIn) {
+                    const key = `${e.source}->${newArchId}`;
+                    if (e.source !== newArchId && !seenBoundaryPairs.has(key)) {
+                      seenBoundaryPairs.add(key);
+                      rewiredEdges.push({
+                        ...e,
+                        target: newArchId,
+                        targetHandle: "left",
+                        manualHandles: false,
+                      });
+                    }
+                  } else {
+                    rewiredEdges.push(e);
+                  }
+                }
+                nextEdges = rewiredEdges;
+
+                if (archiveId) {
+                  nextArchives = nextArchives.map((a) =>
+                    a.id === archiveId
+                      ? {
+                          ...a,
+                          memberIds: [
+                            ...a.memberIds.filter((mid) => !memberSet.has(mid)),
+                            newArchId,
+                          ],
+                        }
+                      : a
+                  );
+                }
+
+                nextArchives.push(newArch);
+                createdArchiveIds.push(newArchId);
+                if (archPlan.id) {
+                  planArchMap.set(archPlan.id, { id: newArchId, outputs });
+                }
+                planArchMap.set(`plan-arch-${idx + 1}`, { id: newArchId, outputs });
+                result.archivesCreated++;
               }
             }
 
-            // 2. Move / retarget / re-side / relabel AI-selected arrows
+            // =================================================================
+            // PHASE 2: ORGANIZE THE POST-ARCHIVE ROOT CANVAS (SECOND!)
+            // Root items = [...createdArchives, ...remainingUnarchivedCards]
+            // =================================================================
+            const existingVisibleArchiveIds = (session.archives || [])
+              .filter((a) => visibleIds.has(a.id) && !archivedMemberIds.has(a.id))
+              .map((a) => a.id);
+            for (const aid of existingVisibleArchiveIds) {
+              if (!origAbsLayouts[aid]) {
+                const base = session.cardLayouts[aid] || {
+                  x: 160,
+                  y: 120,
+                  width: 380,
+                  height: 280,
+                  color: "white" as CardColor,
+                };
+                const abs = getAbsolutePos(aid, session.cardLayouts, session.groups);
+                origAbsLayouts[aid] = { ...base, x: abs.x, y: abs.y };
+              }
+            }
+
+            const postArchiveRootIds = [
+              ...createdArchiveIds,
+              ...existingVisibleArchiveIds,
+              ...allIds.filter((id) => !archivedMemberIds.has(id)),
+            ];
+            const postArchiveRootSet = new Set(postArchiveRootIds);
+            const createdArchiveSet = new Set(createdArchiveIds);
+
+            const resolveId = (id: string) => planArchMap.get(id)?.id ?? id;
+            const isPostArchiveRootEdge = ({ source, target }: EvidenceEdge) =>
+              postArchiveRootSet.has(source) && postArchiveRootSet.has(target);
+
+            // 2A. Delete AI-selected arrows on the root canvas
+            const deleteSet = new Set(plan.deleteEdges.map((d) => d.edgeId));
+            const afterDeleteEdges: EvidenceEdge[] = [];
+            for (const edge of nextEdges) {
+              if (isPostArchiveRootEdge(edge) && deleteSet.has(edge.id)) {
+                result.deletedEdges++;
+              } else {
+                afterDeleteEdges.push(edge);
+              }
+            }
+            nextEdges = afterDeleteEdges;
+
+            // 2B. Move / retarget / re-side / relabel AI-selected arrows
             const moveById = new Map(plan.moveEdges.map((m) => [m.edgeId, m]));
             const aiExplicitHandleEdgeIds = new Set<string>();
             nextEdges = nextEdges.map((edge) => {
               const mv = moveById.get(edge.id);
-              if (!mv || !isCanvasEdge(edge)) return edge;
-              const nextSource =
-                mv.source && validCardIds.has(mv.source)
-                  ? mv.source
-                  : edge.source;
-              const nextTarget =
-                mv.target && validCardIds.has(mv.target)
-                  ? mv.target
-                  : edge.target;
+              if (!mv || !isPostArchiveRootEdge(edge)) return edge;
+              const resolvedSrc = mv.source ? resolveId(mv.source) : edge.source;
+              const resolvedTgt = mv.target ? resolveId(mv.target) : edge.target;
+              const nextSource = postArchiveRootSet.has(resolvedSrc)
+                ? resolvedSrc
+                : edge.source;
+              const nextTarget = postArchiveRootSet.has(resolvedTgt)
+                ? resolvedTgt
+                : edge.target;
               if (nextSource === nextTarget) return edge;
 
               const explicitSH = isValidHandle(mv.sourceHandle)
@@ -5001,84 +5284,132 @@ export const useInvestigationStore = create<InvestigationStore>()(
               };
             });
 
-            // 3. Create AI-proposed semantic arrows
+            // 2C. Create AI-proposed Archive Output -> Archive & Semantic arrows
             for (const cr of plan.createEdges) {
+              const planArchInfo = planArchMap.get(cr.source);
+              const resolvedSrc = resolveId(cr.source);
+              const resolvedTgt = resolveId(cr.target);
               if (
-                !validCardIds.has(cr.source) ||
-                !validCardIds.has(cr.target) ||
-                cr.source === cr.target
+                !postArchiveRootSet.has(resolvedSrc) ||
+                !postArchiveRootSet.has(resolvedTgt) ||
+                resolvedSrc === resolvedTgt
               ) {
                 continue;
               }
-              const duplicate = nextEdges.some(
-                (e) =>
-                  e.source === cr.source &&
-                  e.target === cr.target &&
-                  (!cr.sourceHandle || e.sourceHandle === cr.sourceHandle)
-              );
-              if (duplicate) continue;
 
-              const newId = uid("edge");
-              const explicitSH = isValidHandle(cr.sourceHandle)
+              // Resolve exact archive output handle if source is a newly created archive
+              let resolvedSourceHandle: string | undefined = isValidHandle(cr.sourceHandle)
                 ? cr.sourceHandle
                 : undefined;
+              if (planArchInfo && planArchInfo.outputs.length > 0) {
+                let matchedOut: ArchiveOutputPort | undefined;
+                if (cr.sourceOutputLabel) {
+                  const want = cr.sourceOutputLabel.trim().toLowerCase();
+                  matchedOut = planArchInfo.outputs.find(
+                    (o) => o.label.trim().toLowerCase() === want
+                  );
+                }
+                if (!matchedOut && typeof cr.sourceOutputIndex === "number") {
+                  matchedOut =
+                    planArchInfo.outputs[
+                      Math.max(
+                        0,
+                        Math.min(planArchInfo.outputs.length - 1, cr.sourceOutputIndex)
+                      )
+                    ];
+                }
+                matchedOut = matchedOut || planArchInfo.outputs[0];
+                resolvedSourceHandle = `out-right-${matchedOut.id}`;
+              }
+
               const explicitTH = isValidHandle(cr.targetHandle)
                 ? cr.targetHandle
                 : undefined;
-              if (explicitSH || explicitTH) {
+
+              const existingIdx = nextEdges.findIndex(
+                (e) => e.source === resolvedSrc && e.target === resolvedTgt
+              );
+              if (existingIdx !== -1) {
+                // Upgrade existing rewired boundary edge with the AI's matched output handle & label
+                if (planArchInfo && resolvedSourceHandle) {
+                  nextEdges[existingIdx] = {
+                    ...nextEdges[existingIdx],
+                    sourceHandle: resolvedSourceHandle,
+                    targetHandle: explicitTH ?? "left",
+                    kind: cr.kind,
+                    label: cr.label || nextEdges[existingIdx].label,
+                  };
+                }
+                continue;
+              }
+
+              const newId = uid("edge");
+              if (
+                (resolvedSourceHandle && !resolvedSourceHandle.startsWith("out-")) ||
+                explicitTH
+              ) {
                 aiExplicitHandleEdgeIds.add(newId);
               }
 
               nextEdges.push({
                 id: newId,
-                source: cr.source,
-                target: cr.target,
-                sourceHandle: explicitSH ?? "right",
+                source: resolvedSrc,
+                target: resolvedTgt,
+                sourceHandle: resolvedSourceHandle ?? "right",
                 targetHandle: explicitTH ?? "left",
-                manualHandles: Boolean(explicitSH || explicitTH),
+                manualHandles: Boolean(
+                  !resolvedSourceHandle?.startsWith("out-") &&
+                    (resolvedSourceHandle || explicitTH)
+                ),
                 kind: cr.kind,
                 label: cr.label,
               });
               result.createdEdges++;
             }
 
-            // 4. Compute absolute positions from AI's L->R semantic reading columns
+            // 2D. Arrange ALL post-archive root items (Archives + Remaining Root Cards) cleanly L -> R!
             const absLayouts: Record<string, CanvasCardLayout> = {};
-            for (const id of allIds) {
-              const base = session.cardLayouts[id] || {
+            for (const id of postArchiveRootIds) {
+              absLayouts[id] = origAbsLayouts[id] || {
                 x: 100,
                 y: 100,
-                width: 340,
-                height: 280,
+                width: createdArchiveSet.has(id) ? 380 : 340,
+                height: createdArchiveSet.has(id) ? 280 : 280,
                 color: "white" as CardColor,
               };
-              const abs = getAbsolutePos(id, session.cardLayouts, session.groups);
-              absLayouts[id] = { ...base, x: abs.x, y: abs.y };
             }
 
             if (applyLayout) {
               const placed = new Set<string>();
               const cleanCols: string[][] = [];
               for (const col of plan.columns) {
-                const filtered = col.filter(
-                  (id) => validCardIds.has(id) && !placed.has(id)
-                );
+                const filtered = col
+                  .map((id) => resolveId(id))
+                  .filter(
+                    (id) => postArchiveRootSet.has(id) && !placed.has(id)
+                  );
                 if (filtered.length > 0) {
                   filtered.forEach((id) => placed.add(id));
                   cleanCols.push(filtered);
                 }
               }
-              const leftovers = allIds.filter((id) => !placed.has(id));
+              // Ensure any created archives not listed in plan.columns still get clean L->R columns
+              for (const aid of createdArchiveIds) {
+                if (!placed.has(aid)) {
+                  placed.add(aid);
+                  cleanCols.push([aid]);
+                }
+              }
+              const leftovers = postArchiveRootIds.filter((id) => !placed.has(id));
               if (leftovers.length > 0) {
                 cleanCols.push(leftovers);
               }
 
-              const COL_GAP = 128;
+              const COL_GAP = createdArchiveIds.length > 0 ? 156 : 128;
               const ROW_GAP = 54;
               const BASE_X = 64;
               const BASE_Y = 88;
 
-              // Compute column heights so all columns center cleanly along the reading axis
               const colHeights = cleanCols.map((col) =>
                 col.reduce((acc, id, idx) => {
                   const l = absLayouts[id];
@@ -5113,10 +5444,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
               }
             }
 
-            // 5. Apply AI thematic groups (or refit existing groups cleanly)
-            const nextLayouts: Record<string, CanvasCardLayout> = {
-              ...session.cardLayouts,
-            };
+            // 2E. Apply thematic groups to post-archive root items (never wrapping newly created archives!)
             let nextGroups: CanvasGroup[] = session.groups;
 
             if (applyGroups && plan.groups.length > 0) {
@@ -5124,9 +5452,14 @@ export const useInvestigationStore = create<InvestigationStore>()(
               const builtGroups: CanvasGroup[] = [];
 
               for (const gPlan of plan.groups) {
-                const members = gPlan.memberIds.filter(
-                  (id) => validCardIds.has(id) && !assignedCards.has(id)
-                );
+                const members = gPlan.memberIds
+                  .map((id) => resolveId(id))
+                  .filter(
+                    (id) =>
+                      postArchiveRootSet.has(id) &&
+                      !createdArchiveSet.has(id) &&
+                      !assignedCards.has(id)
+                  );
                 if (members.length === 0) continue;
                 members.forEach((id) => assignedCards.add(id));
 
@@ -5173,8 +5506,8 @@ export const useInvestigationStore = create<InvestigationStore>()(
                 result.groupsApplied++;
               }
 
-              // Unassigned cards sit cleanly in top-level absolute coordinates
-              for (const id of allIds) {
+              // Unassigned post-archive root items (including ALL created Archives) sit cleanly in top-level absolute coordinates!
+              for (const id of postArchiveRootIds) {
                 if (!assignedCards.has(id)) {
                   const l = absLayouts[id];
                   nextLayouts[id] = {
@@ -5186,14 +5519,24 @@ export const useInvestigationStore = create<InvestigationStore>()(
                 }
               }
 
-              nextGroups = [...session.groups.filter((group) => !isCanvasGroup(group)), ...builtGroups];
+              nextGroups = [
+                ...session.groups.filter((group) => !isCanvasGroup(group)),
+                ...builtGroups,
+              ];
             } else {
-              // Keep existing groups and refit them around their members' updated positions
-              nextGroups = session.groups.map((grp) => {
-                const members = allIds.filter(
-                  (id) => session.cardLayouts[id]?.groupId === grp.id
+              // Refit existing groups around surviving non-archived members, and drop emptied sections
+              const survivingGroups: CanvasGroup[] = [];
+              for (const grp of session.groups) {
+                if (!isCanvasGroup(grp)) {
+                  survivingGroups.push(grp);
+                  continue;
+                }
+                const members = postArchiveRootIds.filter(
+                  (id) =>
+                    !createdArchiveSet.has(id) &&
+                    session.cardLayouts[id]?.groupId === grp.id
                 );
-                if (members.length === 0) return grp;
+                if (members.length === 0) continue;
                 let minX = Infinity;
                 let minY = Infinity;
                 let maxX = -Infinity;
@@ -5217,17 +5560,17 @@ export const useInvestigationStore = create<InvestigationStore>()(
                     y: Math.round(l.y - gy),
                   };
                 }
-                return {
+                survivingGroups.push({
                   ...grp,
                   x: gx,
                   y: gy,
                   width: Math.max(360, Math.round(maxX - minX + 48)),
                   height: Math.max(240, Math.round(maxY - minY + 78)),
-                };
-              });
+                });
+              }
 
-              for (const id of allIds) {
-                if (!session.cardLayouts[id]?.groupId) {
+              for (const id of postArchiveRootIds) {
+                if (createdArchiveSet.has(id) || !session.cardLayouts[id]?.groupId) {
                   const l = absLayouts[id];
                   nextLayouts[id] = {
                     ...l,
@@ -5237,276 +5580,17 @@ export const useInvestigationStore = create<InvestigationStore>()(
                   };
                 }
               }
+
+              nextGroups = survivingGroups;
             }
 
-            // 5B. Apply AI-proposed Archive consolidations (topical summarization folders with moved cards, symlinks, and cloned sources)
-            let nextArchives: ArchiveNodeModel[] = [...(session.archives || [])];
-            let nextSources: EvidenceSource[] = [...session.sources];
-            let nextSymlinks: SymlinkNodeModel[] = [...(session.symlinks || [])];
-            const archivedMemberIds = new Set<string>();
-            const sourceMap = new Map(session.sources.map((s) => [s.id, s]));
-            const noteIdSet = new Set(session.notes.map((n) => n.id));
-            const goalIdSet = new Set((session.goals || []).map((g) => g.id));
-            const flashcardIdSet = new Set((session.flashcards || []).map((f) => f.id));
-            const imageIdSet = new Set((session.images || []).map((i) => i.id));
-            const archiveIdSet = new Set((session.archives || []).map((a) => a.id));
-
-            const inferTargetKind = (id: string): SymlinkTargetKind | null => {
-              if (sourceMap.has(id)) return "source";
-              if (noteIdSet.has(id)) return "note";
-              if (goalIdSet.has(id)) return "goal";
-              if (flashcardIdSet.has(id)) return "flashcard";
-              if (imageIdSet.has(id)) return "image";
-              if (archiveIdSet.has(id)) return "archive";
-              return null;
-            };
-
-            if (
-              applyArchives &&
-              Array.isArray(plan.archives) &&
-              plan.archives.length > 0
-            ) {
-              const now = new Date().toISOString();
-              const activeCaseId = get().activeCaseId;
-              for (const archPlan of plan.archives) {
-                const members = (archPlan.memberIds || []).filter(
-                  (id) => validCardIds.has(id) && !archivedMemberIds.has(id)
-                );
-                const memberSet = new Set(members);
-                const symlinkSourceIds = (archPlan.symlinkMemberIds || []).filter(
-                  (id) => validCardIds.has(id) && !memberSet.has(id) && inferTargetKind(id) !== null
-                );
-                const cloneSrcIds = (archPlan.cloneSourceIds || []).filter(
-                  (id) =>
-                    validCardIds.has(id) &&
-                    !memberSet.has(id) &&
-                    !symlinkSourceIds.includes(id) &&
-                    sourceMap.has(id)
-                );
-
-                const totalContained = members.length + symlinkSourceIds.length + cloneSrcIds.length;
-                if (totalContained < 2 || members.length === 0) continue;
-
-                let minX = Infinity;
-                let minY = Infinity;
-                let maxX = -Infinity;
-                let maxY = -Infinity;
-                const savedCards: Record<string, CanvasCardLayout> = {};
-                for (const mid of members) {
-                  archivedMemberIds.add(mid);
-                  const l = absLayouts[mid] || nextLayouts[mid];
-                  if (l) {
-                    const h = l.collapsed ? 86 : l.height;
-                    minX = Math.min(minX, l.x);
-                    minY = Math.min(minY, l.y);
-                    maxX = Math.max(maxX, l.x + l.width);
-                    maxY = Math.max(maxY, l.y + h);
-                    savedCards[mid] = { ...l, groupId: undefined };
-                  }
-                }
-
-                let innerMaxX = 64;
-                if (Number.isFinite(minX) && Number.isFinite(minY)) {
-                  for (const mid of members) {
-                    const orig = savedCards[mid];
-                    if (orig) {
-                      const rx = Math.round(orig.x - minX + 64);
-                      const ry = Math.round(orig.y - minY + 64);
-                      nextLayouts[mid] = {
-                        ...orig,
-                        groupId: undefined,
-                        x: rx,
-                        y: ry,
-                      };
-                      innerMaxX = Math.max(innerMaxX, rx + orig.width);
-                    }
-                  }
-                }
-
-                // Spawn symlinked references inside the archive (keeping original cards untouched!)
-                const archiveMemberIds: string[] = [...members];
-                let extraRowY = 64;
-                for (const targetId of symlinkSourceIds) {
-                  const targetKind = inferTargetKind(targetId);
-                  if (!targetKind) continue;
-                  const sym: SymlinkNodeModel = {
-                    id: uid("sym"),
-                    targetCaseId: activeCaseId,
-                    targetId,
-                    targetKind,
-                    createdAt: now,
-                  };
-                  nextSymlinks.push(sym);
-                  archiveMemberIds.push(sym.id);
-                  const origL = absLayouts[targetId] || nextLayouts[targetId];
-                  nextLayouts[sym.id] = {
-                    x: innerMaxX + 72,
-                    y: extraRowY,
-                    width: targetKind === "source" ? 360 : 320,
-                    height: targetKind === "source" ? 260 : 230,
-                    color: origL?.color ?? "lavender",
-                    manuallyMoved: false,
-                  };
-                  extraRowY += (targetKind === "source" ? 260 : 230) + 36;
-                }
-
-                // Clone any requested sources independently into the archive
-                for (const srcId of cloneSrcIds) {
-                  const orig = sourceMap.get(srcId);
-                  if (!orig) continue;
-                  const cloned: EvidenceSource = {
-                    ...JSON.parse(JSON.stringify(orig)),
-                    id: uid("src"),
-                    clippedAt: now,
-                  };
-                  nextSources.push(cloned);
-                  archiveMemberIds.push(cloned.id);
-                  const origL = absLayouts[srcId] || nextLayouts[srcId];
-                  nextLayouts[cloned.id] = {
-                    x: innerMaxX + 72,
-                    y: extraRowY,
-                    width: origL?.width ?? 400,
-                    height: origL?.height ?? 360,
-                    color: origL?.color ?? "white",
-                    manuallyMoved: false,
-                  };
-                  extraRowY += (origL?.height ?? 360) + 36;
-                }
-
-                const newArchId = uid("arch");
-                const outputs = (
-                  archPlan.outputs && archPlan.outputs.length > 0
-                    ? archPlan.outputs
-                    : ["Key synthesis"]
-                )
-                  .slice(0, 5)
-                  .map((label) => ({
-                    id: uid("out"),
-                    label: label.trim().slice(0, 48) || "Key takeaway",
-                  }));
-
-                const cleanSummary = (archPlan.summary || archPlan.reason || "")
-                  .trim()
-                  .slice(0, 1200);
-                const summaryHtml = cleanSummary
-                  ? `<p>${escapeHtml(cleanSummary)}</p>`
-                  : `<p>Consolidated ${archiveMemberIds.length} related items.</p>`;
-
-                const boundaryEdges = nextEdges.filter(
-                  (e) =>
-                    (memberSet.has(e.source) && !memberSet.has(e.target)) ||
-                    (!memberSet.has(e.source) && memberSet.has(e.target))
-                );
-
-                const newArch: ArchiveNodeModel = {
-                  id: newArchId,
-                  title: (archPlan.title || "Archived Topic").trim().slice(0, 56),
-                  html: summaryHtml,
-                  plainText: cleanSummary || `Consolidated ${archiveMemberIds.length} related items.`,
-                  outputs,
-                  showInheritedOutputs: true,
-                  memberIds: archiveMemberIds,
-                  parentArchiveId: archiveId,
-                  subgoals: [],
-                  metadata: {
-                    description: cleanSummary,
-                    tags: ["ai-archived"],
-                    properties: [],
-                  },
-                  originalLayout: {
-                    cards: savedCards,
-                    groups: [],
-                    connections: boundaryEdges,
-                  },
-                  createdAt: now,
-                  updatedAt: now,
-                };
-
-                const archX = Number.isFinite(minX)
-                  ? Math.round((minX + maxX) / 2 - 190)
-                  : 160 + result.archivesCreated * 420;
-                const archY = Number.isFinite(minY)
-                  ? Math.round((minY + maxY) / 2 - 150)
-                  : 140;
-
-                nextLayouts[newArchId] = {
-                  x: archX,
-                  y: archY,
-                  width: 380,
-                  height: Math.max(260, 220 + outputs.length * 32),
-                  color: "white",
-                  manuallyMoved: false,
-                };
-
-                // Rewire boundary edges to the new archive node
-                const rewiredEdges: EvidenceEdge[] = [];
-                const seenBoundaryPairs = new Set<string>();
-                for (const e of nextEdges) {
-                  const srcIn = memberSet.has(e.source);
-                  const tgtIn = memberSet.has(e.target);
-                  if (srcIn && !tgtIn) {
-                    const key = `${newArchId}->${e.target}`;
-                    if (!seenBoundaryPairs.has(key)) {
-                      seenBoundaryPairs.add(key);
-                      rewiredEdges.push({
-                        ...e,
-                        source: newArchId,
-                        sourceHandle: outputs[0]
-                          ? `out-right-${outputs[0].id}`
-                          : "right",
-                        manualHandles: false,
-                      });
-                    }
-                  } else if (!srcIn && tgtIn) {
-                    const key = `${e.source}->${newArchId}`;
-                    if (!seenBoundaryPairs.has(key)) {
-                      seenBoundaryPairs.add(key);
-                      rewiredEdges.push({
-                        ...e,
-                        target: newArchId,
-                        targetHandle: "left",
-                        manualHandles: false,
-                      });
-                    }
-                  } else {
-                    rewiredEdges.push(e);
-                  }
-                }
-                nextEdges = rewiredEdges;
-
-                if (archiveId) {
-                  nextArchives = nextArchives.map((a) =>
-                    a.id === archiveId
-                      ? {
-                          ...a,
-                          memberIds: [
-                            ...a.memberIds.filter((mid) => !memberSet.has(mid)),
-                            newArchId,
-                          ],
-                        }
-                      : a
-                  );
-                }
-
-                nextArchives.push(newArch);
-                result.archivesCreated++;
-              }
-
-              // Drop any newly-emptied sections after archiving their members
-              if (archivedMemberIds.size > 0) {
-                nextGroups = nextGroups.filter((grp) => {
-                  if (!isCanvasGroup(grp)) return true;
-                  return Object.entries(nextLayouts).some(
-                    ([cid, l]) =>
-                      l.groupId === grp.id && !archivedMemberIds.has(cid)
-                  );
-                });
-              }
-            }
-
-            // 6. Optimize non-manual, non-AI-explicit edges to cleanest shortest sides
+            // 2F. Optimize non-manual, non-AI-explicit, non-output-port edges to cleanest shortest sides
             const finalEdges = nextEdges.map((edge) => {
-              if (!isCanvasEdge(edge) || edge.manualHandles || aiExplicitHandleEdgeIds.has(edge.id)) {
+              if (
+                !isPostArchiveRootEdge(edge) ||
+                edge.manualHandles ||
+                aiExplicitHandleEdgeIds.has(edge.id)
+              ) {
                 return edge;
               }
               if (
@@ -5529,7 +5613,6 @@ export const useInvestigationStore = create<InvestigationStore>()(
             return {
               ...session,
               sources: nextSources,
-              symlinks: nextSymlinks,
               groups: nextGroups,
               archives: nextArchives,
               cardLayouts: nextLayouts,

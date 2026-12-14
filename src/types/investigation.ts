@@ -438,6 +438,10 @@ export interface AiOrganizeEdgeCreate {
   target: string;
   sourceHandle?: string;
   targetHandle?: string;
+  /** When source is a planned archive, attach directly to this output port index (0-based) */
+  sourceOutputIndex?: number;
+  /** Optional output port label to match on a planned archive */
+  sourceOutputLabel?: string;
   kind: EvidenceEdgeKind;
   label: string;
   reason: string;
@@ -458,14 +462,16 @@ export interface AiOrganizeGroupPlan {
 }
 
 export interface AiOrganizeArchivePlan {
+  /** Plan-local archive ID (e.g. "plan-arch-1") so post-archive edges & columns can reference it */
+  id?: string;
   title: string;
   summary: string;
   outputs: string[];
   memberIds: string[];
-  /** Optional shared card IDs to include inside the archive as live symlinks (keeping originals in place) */
-  symlinkMemberIds?: string[];
-  /** Optional source IDs to clone independently inside the archive (keeping originals in place) */
+  /** Optional source IDs to clone independently inside this archive when needed from an earlier archive */
   cloneSourceIds?: string[];
+  /** Earlier plan archive IDs whose outputs or sources this archive depends on */
+  dependsOnArchiveIds?: string[];
   reason: string;
 }
 
@@ -474,6 +480,7 @@ export interface AiCanvasOrganizePlan {
   readingFlow: string;
   engineLabel: string;
   mode?: AiOrganizeMode;
+  chainArchives?: boolean;
   cardsReadCount: number;
   linksReadCount: number;
   deleteEdges: AiOrganizeEdgeDelete[];
