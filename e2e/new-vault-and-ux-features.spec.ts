@@ -313,13 +313,23 @@ test.describe("Vault, Panels, Images, Sidebar UX & Tab Caching", () => {
 
     await aiDialog.getByRole("radio", { name: "Archive & Distill" }).click();
     await expect(
-      aiDialog.getByRole("button", { name: "Archive clusters" })
+      aiDialog.getByRole("button", { name: "Summarize into archives" })
     ).toHaveAttribute("aria-pressed", "true");
 
     await aiDialog.getByRole("button", { name: "Analyze & Organize" }).click();
     const preview = aiDialog.getByTestId("ai-organize-plan-preview");
     await expect(preview).toBeVisible();
-    await expect(preview.getByText(/Archive Clusters into Folders/i)).toBeVisible();
+    await expect(
+      preview.getByText(/Topical Summarization Archives/i)
+    ).toBeVisible();
+
+    // Ensure AI NEVER names archives after generic workflow stages
+    const archivesListText = await preview
+      .getByTestId("ai-organize-archives-list")
+      .innerText();
+    expect(archivesListText).not.toMatch(/Personal Synthesis/i);
+    expect(archivesListText).not.toMatch(/Active Recall/i);
+    expect(archivesListText).toMatch(/Summary of /i);
 
     await aiDialog.getByRole("button", { name: "Apply AI Organization" }).click();
     await expect(aiDialog).toBeHidden();
@@ -330,6 +340,59 @@ test.describe("Vault, Panels, Images, Sidebar UX & Tab Caching", () => {
     // Undo restores everything in 1 step
     await page.keyboard.press("ControlOrMeta+z");
     await expect(page.locator(".react-flow__node-archiveCard")).toHaveCount(0);
+
+    expect(errors).toEqual([]);
+  });
+
+  test("universal symlinks work on notes & sources with dashed border, live sync, jump-to-original, and source cloning", async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    await page.goto("/");
+
+    // 1. Right-click a note node -> Create symlink here
+    const firstNote = page.locator(".react-flow__node-noteCard").first();
+    await expect(firstNote).toBeVisible();
+    await firstNote.click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Create symlink here" }).click();
+
+    const symlinkNode = page.locator(".react-flow__node-symlinkCard").first();
+    await expect(symlinkNode).toBeVisible();
+    await expect(symlinkNode.getByText("Symlink")).toBeVisible();
+
+    // Verify distinctive dashed symlink border
+    const borderStyle = await symlinkNode
+      .locator('[data-symlink-node="true"]')
+      .evaluate((el) => window.getComputedStyle(el).borderStyle);
+    expect(borderStyle).toBe("dashed");
+
+    // 2. Click Jump button on symlink -> focuses & selects the original note
+    await symlinkNode.getByRole("button", { name: "Jump to original" }).click();
+    await expect(firstNote).toHaveClass(/selected/);
+
+    // 3. Remove symlink -> original note stays intact
+    const noteCountBefore = await page
+      .locator(".react-flow__node-noteCard")
+      .count();
+    await symlinkNode.click({ button: "right" });
+    await page
+      .getByRole("menuitem", { name: /Remove symlink/i })
+      .click();
+    await expect(page.locator(".react-flow__node-symlinkCard")).toHaveCount(0);
+    await expect(page.locator(".react-flow__node-noteCard")).toHaveCount(
+      noteCountBefore
+    );
+
+    // 4. Right-click a browser source -> Clone source -> independent copy added while original stays intact
+    const sourceCountBefore = await page
+      .locator(".react-flow__node-browserCard")
+      .count();
+    const firstBrowser = page.locator(".react-flow__node-browserCard").first();
+    await firstBrowser.click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Clone source" }).click();
+    await expect(page.locator(".react-flow__node-browserCard")).toHaveCount(
+      sourceCountBefore + 1
+    );
 
     expect(errors).toEqual([]);
   });

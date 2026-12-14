@@ -13,6 +13,7 @@ import { createPortal } from "react-dom";
 import { useInView } from "framer-motion";
 import {
   Archive,
+  ArrowUpRight,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
@@ -29,6 +30,7 @@ import {
   Image as ImageIcon,
   ImagePlus,
   Layers,
+  Link2,
   Pencil,
   Search,
   SlidersHorizontal,
@@ -44,10 +46,12 @@ import {
   CardColor,
   CaseDefinition,
   CaseSessionState,
+  SymlinkTargetKind,
 } from "@/types/investigation";
 import {
   countArchiveTotalItems,
   getArchiveBreadcrumbPath,
+  getCardOwnerArchiveId,
 } from "@/lib/archiveUtils";
 import { isTauriRuntime, revealInFinder } from "@/services/tauriBridge";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -64,13 +68,14 @@ const CLUSTER_TONES: Record<CardColor, string> = {
 };
 const CONNECTION_TONES: CardColor[] = ["sky", "sage", "lavender", "yellow", "rose"];
 
-type MovableKind = "note" | "source" | "goal" | "flashcard" | "image" | "archive";
+type MovableKind = "note" | "source" | "goal" | "flashcard" | "image" | "archive" | "symlink";
 
 interface DragMovePayload {
   kind: MovableKind;
   itemId: string;
   sourceCaseId: string;
   title: string;
+  action?: "move" | "symlink";
 }
 
 type SidebarMenuTarget =
@@ -161,6 +166,7 @@ type ExplorerScope = {
   goals: CaseSessionState["goals"];
   flashcards: CaseSessionState["flashcards"];
   images: CaseSessionState["images"];
+  symlinks: NonNullable<CaseSessionState["symlinks"]>;
 };
 
 const folderIndexCache = new WeakMap<
@@ -182,6 +188,7 @@ function indexFolder(root: CaseDefinition, session: CaseSessionState | undefined
     session?.goals,
     session?.flashcards,
     session?.images,
+    session?.symlinks,
   ];
   const cached = folderIndexCache.get(root);
   if (cached && inputs.every((value, index) => value === cached.inputs[index])) {
@@ -196,7 +203,15 @@ function indexFolder(root: CaseDefinition, session: CaseSessionState | undefined
   const goals = session?.goals ?? root.starterGoals ?? [];
   const flashcards = session?.flashcards ?? root.starterFlashcards ?? [];
   const images = session?.images ?? root.starterImages ?? [];
-  const allFiles = [...notes, ...sources, ...goals, ...flashcards, ...images];
+  const symlinks = session?.symlinks ?? root.starterSymlinks ?? [];
+  const allFiles = [
+    ...notes,
+    ...sources,
+    ...goals,
+    ...flashcards,
+    ...images,
+    ...symlinks.map((sy) => ({ id: sy.id, title: sy.alias || "Symlink" })),
+  ];
   const children = new Map<string | null, ExplorerScope>();
   const getScope = (id: string | null) => {
     let scope = children.get(id);
@@ -209,6 +224,7 @@ function indexFolder(root: CaseDefinition, session: CaseSessionState | undefined
         goals: [],
         flashcards: [],
         images: [],
+        symlinks: [],
       };
       children.set(id, scope);
     }
@@ -225,6 +241,7 @@ function indexFolder(root: CaseDefinition, session: CaseSessionState | undefined
   for (const goal of goals) getScope(owner.get(goal.id) ?? null).goals.push(goal);
   for (const deck of flashcards) getScope(owner.get(deck.id) ?? null).flashcards.push(deck);
   for (const img of images) getScope(owner.get(img.id) ?? null).images.push(img);
+  for (const sym of symlinks) getScope(owner.get(sym.id) ?? null).symlinks.push(sym);
 
   const adjacency = new Map<string, string[]>();
   const titles = new Map(allFiles.map(({ id, title }) => [id, title]));
@@ -534,6 +551,9 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
   );
   const updateImageNode = useInvestigationStore((s) => s.updateImageNode);
   const deleteImageNode = useInvestigationStore((s) => s.deleteImageNode);
+  const cloneSource = useInvestigationStore((s) => s.cloneSource);
+  const createSymlinkNode = useInvestigationStore((s) => s.createSymlinkNode);
+  const deleteSymlinkNode = useInvestigationStore((s) => s.deleteSymlinkNode);
 
   const [filterText, setFilterText] = useState("");
   const [expandedFolders, setExpandedFolders] = useState<
@@ -804,6 +824,19 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
           matches(deck) || deck.category.toLowerCase().includes(normalizedFilter)
       ) ?? [];
     const scopedImages = scope?.images.filter(matches) ?? [];
+    const scopedSymlinks = (scope?.symlinks ?? []).map((sym) => {
+      const targetSess = sessions[sym.targetCaseId];
+      const liveTitle =
+        sym.alias ||
+        targetSess?.notes.find((n) => n.id === sym.targetId)?.title ||
+        targetSess?.sources.find((s) => s.id === sym.targetId)?.title ||
+        (targetSess?.goals || []).find((g) => g.id === sym.targetId)?.title ||
+        (targetSess?.flashcards || []).find((f) => f.id === sym.targetId)?.title ||
+        (targetSess?.images || []).find((i) => i.id === sym.targetId)?.title ||
+        (targetSess?.archives || []).find((a) => a.id === sym.targetId)?.title ||
+        "Missing Target";
+      return { sym, title: liveTitle };
+    }).filter(({ title }) => title.toLowerCase().includes(normalizedFilter));
 
     const rows = new Map<string, () => React.ReactNode>([
       ...scopedNotes.map((note) => [
@@ -1042,6 +1075,57 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
                 fileKind: "image",
                 itemId: img.id,
                 title: img.title,
+                rootDef,
+                scopeArchiveId,
+              });
+            }}
+          />
+        ),
+      ] as const),
+
+      ...scopedSymlinks.map(({ sym, title: symTitle }) => [
+        sym.id,
+        () => (
+          <ExplorerFileRow
+            key={sym.id}
+            selected={false}
+            icon={<Link2 className="h-3.5 w-3.5 text-indigo-600/85" />}
+            title={symTitle}
+            badge="↗"
+            onDragStart={(e) =>
+              startDragItem(e, {
+                kind: "symlink",
+                itemId: sym.id,
+                sourceCaseId: rootDef.id,
+                title: symTitle,
+              })
+            }
+            onClick={() => {
+              const targetSess = sessions[sym.targetCaseId];
+              const ownerArchId = targetSess
+                ? getCardOwnerArchiveId(sym.targetId, targetSess.archives || [])
+                : null;
+              navigateWorkspace(
+                { caseId: sym.targetCaseId, archiveId: ownerArchId, mode: "canvas" },
+                () => {
+                  setSelectedCanvasIds([sym.targetId]);
+                  if (sym.targetKind === "note") openInspector("note", sym.targetId);
+                  else if (sym.targetKind === "source") openInspector("source", sym.targetId);
+                  else if (sym.targetKind === "image") openInspector("image", sym.targetId);
+                  else if (sym.targetKind === "archive") openInspector("archive", sym.targetId);
+                }
+              );
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setMenuTarget({
+                kind: "file",
+                x: e.clientX,
+                y: e.clientY,
+                fileKind: "symlink",
+                itemId: sym.id,
+                title: symTitle,
                 rootDef,
                 scopeArchiveId,
               });
@@ -1760,6 +1844,22 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
                     itemId: menuTarget.archive.id,
                     sourceCaseId: menuTarget.rootDef.id,
                     title: menuTarget.archive.title,
+                    action: "move",
+                  })
+                )
+              }
+            />
+            <SidebarMenuItem
+              icon={<Link2 className="h-3.5 w-3.5 text-indigo-600" />}
+              label="Create symlink in…"
+              onClick={() =>
+                runMenuAction(() =>
+                  setMoveDialog({
+                    kind: "archive",
+                    itemId: menuTarget.archive.id,
+                    sourceCaseId: menuTarget.rootDef.id,
+                    title: menuTarget.archive.title,
+                    action: "symlink",
                   })
                 )
               }
@@ -1798,31 +1898,61 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
 
         {menuTarget?.kind === "file" && (
           <>
-            <SidebarMenuItem
-              icon={<FolderOpen className="h-3.5 w-3.5 text-zinc-500" />}
-              label="Open"
-              onClick={() =>
-                runMenuAction(() =>
-                  navigateWorkspace(
-                    {
-                      caseId: menuTarget.rootDef.id,
-                      archiveId: menuTarget.scopeArchiveId,
-                      mode: "canvas",
-                    },
-                    () => {
-                      setSelectedCanvasIds([menuTarget.itemId]);
-                      if (
-                        menuTarget.fileKind === "note" ||
-                        menuTarget.fileKind === "source" ||
-                        menuTarget.fileKind === "image"
-                      ) {
-                        openInspector(menuTarget.fileKind, menuTarget.itemId);
+            {menuTarget.fileKind === "symlink" ? (
+              <SidebarMenuItem
+                icon={<ArrowUpRight className="h-3.5 w-3.5 text-indigo-600" />}
+                label="Jump to original"
+                onClick={() =>
+                  runMenuAction(() => {
+                    const srcSess = sessions[menuTarget.rootDef.id];
+                    const sym = (srcSess?.symlinks || []).find(
+                      (x) => x.id === menuTarget.itemId
+                    );
+                    if (!sym) return;
+                    const targetSess = sessions[sym.targetCaseId];
+                    const ownerArchId = targetSess
+                      ? getCardOwnerArchiveId(sym.targetId, targetSess.archives || [])
+                      : null;
+                    navigateWorkspace(
+                      { caseId: sym.targetCaseId, archiveId: ownerArchId, mode: "canvas" },
+                      () => {
+                        setSelectedCanvasIds([sym.targetId]);
+                        if (sym.targetKind === "note") openInspector("note", sym.targetId);
+                        else if (sym.targetKind === "source") openInspector("source", sym.targetId);
+                        else if (sym.targetKind === "image") openInspector("image", sym.targetId);
+                        else if (sym.targetKind === "archive") openInspector("archive", sym.targetId);
                       }
-                    }
+                    );
+                  })
+                }
+              />
+            ) : (
+              <SidebarMenuItem
+                icon={<FolderOpen className="h-3.5 w-3.5 text-zinc-500" />}
+                label="Open"
+                onClick={() =>
+                  runMenuAction(() =>
+                    navigateWorkspace(
+                      {
+                        caseId: menuTarget.rootDef.id,
+                        archiveId: menuTarget.scopeArchiveId,
+                        mode: "canvas",
+                      },
+                      () => {
+                        setSelectedCanvasIds([menuTarget.itemId]);
+                        if (
+                          menuTarget.fileKind === "note" ||
+                          menuTarget.fileKind === "source" ||
+                          menuTarget.fileKind === "image"
+                        ) {
+                          openInspector(menuTarget.fileKind, menuTarget.itemId);
+                        }
+                      }
+                    )
                   )
-                )
-              }
-            />
+                }
+              />
+            )}
             <SidebarMenuItem
               icon={<FolderInput className="h-3.5 w-3.5 text-zinc-500" />}
               label="Move to…"
@@ -1833,10 +1963,45 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
                     itemId: menuTarget.itemId,
                     sourceCaseId: menuTarget.rootDef.id,
                     title: menuTarget.title,
+                    action: "move",
                   })
                 )
               }
             />
+            {menuTarget.fileKind !== "symlink" && (
+              <SidebarMenuItem
+                icon={<Link2 className="h-3.5 w-3.5 text-indigo-600" />}
+                label="Create symlink in…"
+                onClick={() =>
+                  runMenuAction(() =>
+                    setMoveDialog({
+                      kind: menuTarget.fileKind,
+                      itemId: menuTarget.itemId,
+                      sourceCaseId: menuTarget.rootDef.id,
+                      title: menuTarget.title,
+                      action: "symlink",
+                    })
+                  )
+                }
+              />
+            )}
+            {menuTarget.fileKind === "source" && (
+              <SidebarMenuItem
+                icon={<Copy className="h-3.5 w-3.5 text-zinc-500" />}
+                label="Clone source"
+                onClick={() =>
+                  runMenuAction(() => {
+                    if (menuTarget.rootDef.id !== activeCaseId) {
+                      selectCase(menuTarget.rootDef.id);
+                    }
+                    const cloned = cloneSource(menuTarget.itemId, {
+                      targetArchiveId: menuTarget.scopeArchiveId,
+                    });
+                    if (cloned) toast.success(`Cloned "${cloned.title}"`);
+                  })
+                }
+              />
+            )}
             {(menuTarget.fileKind === "note" || menuTarget.fileKind === "image") && (
               <SidebarMenuItem
                 icon={<Pencil className="h-3.5 w-3.5 text-zinc-500" />}
@@ -1872,7 +2037,11 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
             <SidebarMenuItem
               danger
               icon={<Trash2 className="h-3.5 w-3.5" />}
-              label="Delete"
+              label={
+                menuTarget.fileKind === "symlink"
+                  ? "Remove symlink"
+                  : "Delete"
+              }
               onClick={() =>
                 runMenuAction(() => {
                   if (menuTarget.rootDef.id !== activeCaseId) {
@@ -1893,6 +2062,9 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
                   } else if (menuTarget.fileKind === "image") {
                     deleteImageNode(menuTarget.itemId);
                     toast.info("Deleted image");
+                  } else if (menuTarget.fileKind === "symlink") {
+                    deleteSymlinkNode(menuTarget.itemId);
+                    toast.info("Removed symlink (original preserved)");
                   }
                 })
               }
@@ -1901,12 +2073,14 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
         )}
       </SidebarContextMenu>
 
-      {/* Accessible Move-To Folder Picker Dialog */}
+      {/* Accessible Move-To / Symlink-In Folder Picker Dialog */}
       <Dialog open={Boolean(moveDialog)} onOpenChange={(o) => !o && setMoveDialog(null)}>
         <DialogContent className="max-w-sm" aria-describedby={undefined}>
           <DialogHeader>
             <DialogTitle className="text-sm">
-              Move &ldquo;{moveDialog?.title}&rdquo; to…
+              {moveDialog?.action === "symlink"
+                ? `Create symlink to “${moveDialog?.title}” in…`
+                : `Move “${moveDialog?.title}” to…`}
             </DialogTitle>
           </DialogHeader>
           {moveDialog && (
@@ -1920,16 +2094,32 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
                       <button
                         type="button"
                         onClick={() => {
-                          const ok = moveItemToFolder(
-                            moveDialog.kind,
-                            moveDialog.itemId,
-                            moveDialog.sourceCaseId,
-                            c.id,
-                            null
-                          );
-                          if (ok) {
-                            setExpandedFolders((prev) => ({ ...prev, [c.id]: true }));
-                            toast.success(`Moved "${moveDialog.title}" to "${c.title}"`);
+                          if (moveDialog.action === "symlink" && moveDialog.kind !== "symlink") {
+                            const created = createSymlinkNode(
+                              moveDialog.kind as SymlinkTargetKind,
+                              moveDialog.itemId,
+                              {
+                                targetCaseId: moveDialog.sourceCaseId,
+                                destCaseId: c.id,
+                                destArchiveId: null,
+                              }
+                            );
+                            if (created) {
+                              setExpandedFolders((prev) => ({ ...prev, [c.id]: true }));
+                              toast.success(`Symlinked "${moveDialog.title}" into "${c.title}"`);
+                            }
+                          } else {
+                            const ok = moveItemToFolder(
+                              moveDialog.kind,
+                              moveDialog.itemId,
+                              moveDialog.sourceCaseId,
+                              c.id,
+                              null
+                            );
+                            if (ok) {
+                              setExpandedFolders((prev) => ({ ...prev, [c.id]: true }));
+                              toast.success(`Moved "${moveDialog.title}" to "${c.title}"`);
+                            }
                           }
                           setMoveDialog(null);
                         }}
@@ -1945,20 +2135,40 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
                             key={a.id}
                             type="button"
                             onClick={() => {
-                              const ok = moveItemToFolder(
-                                moveDialog.kind,
-                                moveDialog.itemId,
-                                moveDialog.sourceCaseId,
-                                c.id,
-                                a.id
-                              );
-                              if (ok) {
-                                setExpandedFolders((prev) => ({
-                                  ...prev,
-                                  [c.id]: true,
-                                  [a.id]: true,
-                                }));
-                                toast.success(`Moved "${moveDialog.title}" to "${a.title}"`);
+                              if (moveDialog.action === "symlink" && moveDialog.kind !== "symlink") {
+                                const created = createSymlinkNode(
+                                  moveDialog.kind as SymlinkTargetKind,
+                                  moveDialog.itemId,
+                                  {
+                                    targetCaseId: moveDialog.sourceCaseId,
+                                    destCaseId: c.id,
+                                    destArchiveId: a.id,
+                                  }
+                                );
+                                if (created) {
+                                  setExpandedFolders((prev) => ({
+                                    ...prev,
+                                    [c.id]: true,
+                                    [a.id]: true,
+                                  }));
+                                  toast.success(`Symlinked "${moveDialog.title}" into "${a.title}"`);
+                                }
+                              } else {
+                                const ok = moveItemToFolder(
+                                  moveDialog.kind,
+                                  moveDialog.itemId,
+                                  moveDialog.sourceCaseId,
+                                  c.id,
+                                  a.id
+                                );
+                                if (ok) {
+                                  setExpandedFolders((prev) => ({
+                                    ...prev,
+                                    [c.id]: true,
+                                    [a.id]: true,
+                                  }));
+                                  toast.success(`Moved "${moveDialog.title}" to "${a.title}"`);
+                                }
                               }
                               setMoveDialog(null);
                             }}

@@ -34,6 +34,8 @@ import {
   SentenceMatchItem,
   SourceHighlight,
   StackedWebEntry,
+  SymlinkNodeModel,
+  SymlinkTargetKind,
   VaultRegistryEntry,
   WorkspaceMode,
 } from "@/types/investigation";
@@ -64,6 +66,7 @@ interface HistorySnapshot {
   goals: GoalNodeModel[];
   flashcards: FlashcardDeckNodeModel[];
   images: CanvasImageModel[];
+  symlinks: SymlinkNodeModel[];
   archives: ArchiveNodeModel[];
   edges: EvidenceEdge[];
   groups: CanvasGroup[];
@@ -229,6 +232,7 @@ function captureSnapshot(
     goals: session.goals || [],
     flashcards: session.flashcards || [],
     images: session.images || [],
+    symlinks: session.symlinks || [],
     archives: session.archives || [],
     edges: session.edges,
     groups: session.groups || [],
@@ -319,6 +323,7 @@ function createInitialSession(caseDef: CaseDefinition): CaseSessionState {
     goals: JSON.parse(JSON.stringify(caseDef.starterGoals || [])),
     flashcards: JSON.parse(JSON.stringify(caseDef.starterFlashcards || [])),
     images: JSON.parse(JSON.stringify(caseDef.starterImages || [])),
+    symlinks: JSON.parse(JSON.stringify(caseDef.starterSymlinks || [])),
     archives: [],
     edges: caseDef.starterEdges.map((e) => ({ ...e })),
     groups: JSON.parse(JSON.stringify(caseDef.starterGroups || [])),
@@ -374,6 +379,7 @@ function normalizeSession(
     goals: Array.isArray(raw.goals) ? raw.goals : base.goals,
     flashcards: Array.isArray(raw.flashcards) ? raw.flashcards : base.flashcards,
     images: Array.isArray(raw.images) ? raw.images : base.images,
+    symlinks: Array.isArray(raw.symlinks) ? raw.symlinks : base.symlinks,
     archives: Array.isArray(raw.archives) ? raw.archives : [],
     edges: Array.isArray(raw.edges) ? raw.edges : base.edges,
     groups: Array.isArray(raw.groups) ? raw.groups : base.groups,
@@ -705,12 +711,41 @@ interface InvestigationStore {
 
   // Physical file & folder reorganization across folders/subfolders
   moveItemToFolder: (
-    kind: "note" | "source" | "goal" | "flashcard" | "image" | "archive",
+    kind: "note" | "source" | "goal" | "flashcard" | "image" | "archive" | "symlink",
     itemId: string,
     sourceCaseId: string,
     targetCaseId: string,
     targetArchiveId: string | null
   ) => boolean;
+
+  // Source Cloning & Universal Symlinked Nodes
+  cloneSource: (
+    sourceId: string,
+    opts?: {
+      x?: number;
+      y?: number;
+      targetCaseId?: string;
+      targetArchiveId?: string | null;
+      title?: string;
+    }
+  ) => EvidenceSource | null;
+  createSymlinkNode: (
+    targetKind: SymlinkTargetKind,
+    targetId: string,
+    opts?: {
+      targetCaseId?: string;
+      destCaseId?: string;
+      destArchiveId?: string | null;
+      x?: number;
+      y?: number;
+      alias?: string;
+    }
+  ) => SymlinkNodeModel | null;
+  updateSymlinkNode: (
+    symlinkId: string,
+    patch: Partial<Pick<SymlinkNodeModel, "alias">>
+  ) => void;
+  deleteSymlinkNode: (symlinkId: string) => void;
 
   // Goal Checklist Nodes (TODO nodes on canvas)
   createGoalNode: (
@@ -1239,6 +1274,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
             goals: prevSnap.goals,
             flashcards: prevSnap.flashcards,
             images: prevSnap.images,
+            symlinks: prevSnap.symlinks || [],
             archives: prevSnap.archives,
             edges: prevSnap.edges,
             groups: prevSnap.groups,
@@ -1294,6 +1330,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
             goals: nextSnap.goals,
             flashcards: nextSnap.flashcards,
             images: nextSnap.images,
+            symlinks: nextSnap.symlinks || [],
             archives: nextSnap.archives,
             edges: nextSnap.edges,
             groups: nextSnap.groups,
@@ -1439,6 +1476,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
             starterGoals: [],
             starterFlashcards: [],
             starterImages: [],
+            starterSymlinks: [],
             starterEdges: [],
             starterGroups: [],
             starterLayouts: {},
@@ -2961,6 +2999,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
             const movedGoals = (srcSession.goals || []).filter((g) => allMovedIds.has(g.id));
             const movedFlashcards = (srcSession.flashcards || []).filter((f) => allMovedIds.has(f.id));
             const movedImages = (srcSession.images || []).filter((i) => allMovedIds.has(i.id));
+            const movedSymlinks = (srcSession.symlinks || []).filter((sy) => allMovedIds.has(sy.id));
             const movedArchives = (srcSession.archives || [])
               .filter((a) => movedArchIds.has(a.id))
               .map((a) =>
@@ -2988,6 +3027,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
               goals: (srcSession.goals || []).filter((g) => !allMovedIds.has(g.id)),
               flashcards: (srcSession.flashcards || []).filter((f) => !allMovedIds.has(f.id)),
               images: (srcSession.images || []).filter((i) => !allMovedIds.has(i.id)),
+              symlinks: (srcSession.symlinks || []).filter((sy) => !allMovedIds.has(sy.id)),
               archives: (srcSession.archives || [])
                 .filter((a) => !movedArchIds.has(a.id))
                 .map((a) => ({
@@ -3013,6 +3053,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
               goals: [...movedGoals, ...(dstSession.goals || [])],
               flashcards: [...movedFlashcards, ...(dstSession.flashcards || [])],
               images: [...movedImages, ...(dstSession.images || [])],
+              symlinks: [...movedSymlinks, ...(dstSession.symlinks || [])],
               archives: [...updatedDstArchives, ...movedArchives],
               edges: [...dstSession.edges, ...movedEdges],
               cardLayouts: { ...dstSession.cardLayouts, ...movedLayouts },
@@ -3126,6 +3167,11 @@ export const useInvestigationStore = create<InvestigationStore>()(
             if (!item) return false;
             nextSrc = { ...nextSrc, images: (srcSession.images || []).filter((i) => i.id !== itemId) };
             nextDst = { ...nextDst, images: [item, ...(dstSession.images || [])] };
+          } else if (kind === "symlink") {
+            const item = (srcSession.symlinks || []).find((sy) => sy.id === itemId);
+            if (!item) return false;
+            nextSrc = { ...nextSrc, symlinks: (srcSession.symlinks || []).filter((sy) => sy.id !== itemId) };
+            nextDst = { ...nextDst, symlinks: [item, ...(dstSession.symlinks || [])] };
           }
 
           set({
@@ -3140,6 +3186,281 @@ export const useInvestigationStore = create<InvestigationStore>()(
           });
           triggerVaultSync();
           return true;
+        },
+
+        cloneSource: (sourceId, opts) => {
+          const state = get();
+          const activeCaseId = state.activeCaseId;
+          const activeSession = state.getActiveSession();
+          const original = activeSession.sources.find((s) => s.id === sourceId);
+          if (!original) return null;
+
+          const destCaseId = opts?.targetCaseId ?? activeCaseId;
+          const destCaseDef = state.cases.find((c) => c.id === destCaseId);
+          if (!destCaseDef) return null;
+
+          const sameCase = destCaseId === activeCaseId;
+          const destArchiveId =
+            opts?.targetArchiveId !== undefined
+              ? opts.targetArchiveId
+              : sameCase
+                ? state.activeArchiveId
+                : null;
+
+          const origOwnerArchive =
+            (activeSession.archives || []).find((a) => a.memberIds.includes(sourceId))?.id ?? null;
+          const sameScope = sameCase && destArchiveId === origOwnerArchive;
+
+          const cloned: EvidenceSource = {
+            ...JSON.parse(JSON.stringify(original)),
+            id: uid("src"),
+            title:
+              opts?.title ||
+              (sameScope ? `${original.title} (Copy)` : original.title),
+            clippedAt: new Date().toISOString(),
+          };
+
+          const origLayout = activeSession.cardLayouts[sourceId];
+          const origAbs = origLayout
+            ? getAbsolutePos(sourceId, activeSession.cardLayouts, activeSession.groups)
+            : { x: 160, y: 140, width: 420, height: 390 };
+
+          if (sameCase) {
+            pushCheckpointInternal(`clone "${original.title}"`);
+            updateActiveSession((session) => {
+              const count = session.sources.length;
+              const x =
+                opts?.x ??
+                (sameScope ? Math.round(origAbs.x + 54) : 120 + (count % 4) * 56);
+              const y =
+                opts?.y ??
+                (sameScope ? Math.round(origAbs.y + 54) : 120 + (count % 4) * 44);
+              const nextArchives = destArchiveId
+                ? (session.archives || []).map((a) =>
+                    a.id === destArchiveId && !a.memberIds.includes(cloned.id)
+                      ? { ...a, memberIds: [...a.memberIds, cloned.id] }
+                      : a
+                  )
+                : session.archives || [];
+
+              return {
+                ...session,
+                sources: [cloned, ...session.sources],
+                archives: nextArchives,
+                cardLayouts: {
+                  ...session.cardLayouts,
+                  [cloned.id]: {
+                    x,
+                    y,
+                    width: origLayout?.width ?? 420,
+                    height: origLayout?.height ?? 390,
+                    color: origLayout?.color ?? "white",
+                    manuallyMoved: true,
+                  },
+                },
+              };
+            });
+            return cloned;
+          }
+
+          // Clone into another vault folder (case)
+          const dstSession =
+            state.sessions[destCaseId] || createInitialSession(destCaseDef);
+          const count = dstSession.sources.length;
+          const x = opts?.x ?? 120 + (count % 4) * 56;
+          const y = opts?.y ?? 120 + (count % 4) * 44;
+          const nextDstArchives = destArchiveId
+            ? (dstSession.archives || []).map((a) =>
+                a.id === destArchiveId && !a.memberIds.includes(cloned.id)
+                  ? { ...a, memberIds: [...a.memberIds, cloned.id] }
+                  : a
+              )
+            : dstSession.archives || [];
+
+          set({
+            sessions: {
+              ...state.sessions,
+              [destCaseId]: {
+                ...dstSession,
+                sources: [cloned, ...dstSession.sources],
+                archives: nextDstArchives,
+                cardLayouts: {
+                  ...dstSession.cardLayouts,
+                  [cloned.id]: {
+                    x,
+                    y,
+                    width: origLayout?.width ?? 420,
+                    height: origLayout?.height ?? 390,
+                    color: origLayout?.color ?? "white",
+                    manuallyMoved: true,
+                  },
+                },
+                lastUpdated: new Date().toISOString(),
+              },
+            },
+          });
+          triggerVaultSync();
+          return cloned;
+        },
+
+        createSymlinkNode: (targetKind, targetId, opts) => {
+          const state = get();
+          const targetCaseId = opts?.targetCaseId ?? state.activeCaseId;
+          const targetCaseDef = state.cases.find((c) => c.id === targetCaseId);
+          if (!targetCaseDef) return null;
+          const targetSession =
+            state.sessions[targetCaseId] || createInitialSession(targetCaseDef);
+
+          // Verify target exists
+          const exists =
+            (targetKind === "note" && targetSession.notes.some((n) => n.id === targetId)) ||
+            (targetKind === "source" && targetSession.sources.some((s) => s.id === targetId)) ||
+            (targetKind === "goal" && (targetSession.goals || []).some((g) => g.id === targetId)) ||
+            (targetKind === "flashcard" && (targetSession.flashcards || []).some((f) => f.id === targetId)) ||
+            (targetKind === "image" && (targetSession.images || []).some((i) => i.id === targetId)) ||
+            (targetKind === "archive" && (targetSession.archives || []).some((a) => a.id === targetId));
+          if (!exists) return null;
+
+          const destCaseId = opts?.destCaseId ?? state.activeCaseId;
+          const destCaseDef = state.cases.find((c) => c.id === destCaseId);
+          if (!destCaseDef) return null;
+
+          const sameAsActive = destCaseId === state.activeCaseId;
+          const destArchiveId =
+            opts?.destArchiveId !== undefined
+              ? opts.destArchiveId
+              : sameAsActive
+                ? state.activeArchiveId
+                : null;
+
+          const sym: SymlinkNodeModel = {
+            id: uid("sym"),
+            targetCaseId,
+            targetId,
+            targetKind,
+            alias: opts?.alias,
+            createdAt: new Date().toISOString(),
+          };
+
+          const origLayout = targetSession.cardLayouts[targetId];
+          const origAbs = origLayout
+            ? getAbsolutePos(targetId, targetSession.cardLayouts, targetSession.groups)
+            : { x: 160, y: 140, width: 340, height: 240 };
+
+          const origOwnerArchive =
+            (targetSession.archives || []).find((a) => a.memberIds.includes(targetId))?.id ?? null;
+          const sameScope = targetCaseId === destCaseId && destArchiveId === origOwnerArchive;
+
+          const defaultWidth =
+            targetKind === "source" ? 360 : targetKind === "archive" ? 360 : 320;
+          const defaultHeight =
+            targetKind === "image" ? 250 : targetKind === "source" ? 260 : 230;
+          const defaultColor: CardColor = origLayout?.color ?? "lavender";
+
+          if (sameAsActive) {
+            pushCheckpointInternal("create symlink");
+            updateActiveSession((session) => {
+              const count = (session.symlinks || []).length;
+              const x =
+                opts?.x ??
+                (sameScope ? Math.round(origAbs.x + origAbs.width + 44) : 140 + (count % 4) * 52);
+              const y =
+                opts?.y ??
+                (sameScope ? Math.round(origAbs.y + 16) : 140 + (count % 4) * 44);
+              const nextArchives = destArchiveId
+                ? (session.archives || []).map((a) =>
+                    a.id === destArchiveId && !a.memberIds.includes(sym.id)
+                      ? { ...a, memberIds: [...a.memberIds, sym.id] }
+                      : a
+                  )
+                : session.archives || [];
+              return {
+                ...session,
+                symlinks: [sym, ...(session.symlinks || [])],
+                archives: nextArchives,
+                cardLayouts: {
+                  ...session.cardLayouts,
+                  [sym.id]: {
+                    x,
+                    y,
+                    width: defaultWidth,
+                    height: defaultHeight,
+                    color: defaultColor,
+                    manuallyMoved: true,
+                  },
+                },
+              };
+            });
+            return sym;
+          }
+
+          // Cross-folder symlink placement
+          const dstSession =
+            state.sessions[destCaseId] || createInitialSession(destCaseDef);
+          const count = (dstSession.symlinks || []).length;
+          const x = opts?.x ?? 140 + (count % 4) * 52;
+          const y = opts?.y ?? 140 + (count % 4) * 44;
+          const nextDstArchives = destArchiveId
+            ? (dstSession.archives || []).map((a) =>
+                a.id === destArchiveId && !a.memberIds.includes(sym.id)
+                  ? { ...a, memberIds: [...a.memberIds, sym.id] }
+                  : a
+              )
+            : dstSession.archives || [];
+
+          set({
+            sessions: {
+              ...state.sessions,
+              [destCaseId]: {
+                ...dstSession,
+                symlinks: [sym, ...(dstSession.symlinks || [])],
+                archives: nextDstArchives,
+                cardLayouts: {
+                  ...dstSession.cardLayouts,
+                  [sym.id]: {
+                    x,
+                    y,
+                    width: defaultWidth,
+                    height: defaultHeight,
+                    color: defaultColor,
+                    manuallyMoved: true,
+                  },
+                },
+                lastUpdated: new Date().toISOString(),
+              },
+            },
+          });
+          triggerVaultSync();
+          return sym;
+        },
+
+        updateSymlinkNode: (symlinkId, patch) => {
+          updateActiveSession((session) => ({
+            ...session,
+            symlinks: (session.symlinks || []).map((sy) =>
+              sy.id === symlinkId ? { ...sy, ...patch } : sy
+            ),
+          }));
+        },
+
+        deleteSymlinkNode: (symlinkId) => {
+          pushCheckpointInternal("remove symlink");
+          updateActiveSession((session) => {
+            const nextLayouts = { ...session.cardLayouts };
+            delete nextLayouts[symlinkId];
+            return {
+              ...session,
+              symlinks: (session.symlinks || []).filter((sy) => sy.id !== symlinkId),
+              archives: (session.archives || []).map((a) => ({
+                ...a,
+                memberIds: a.memberIds.filter((mid) => mid !== symlinkId),
+              })),
+              cardLayouts: nextLayouts,
+              edges: session.edges.filter(
+                (e) => e.source !== symlinkId && e.target !== symlinkId
+              ),
+            };
+          });
         },
 
         deleteFieldNote: (noteId) => {
@@ -4342,6 +4663,9 @@ export const useInvestigationStore = create<InvestigationStore>()(
               images: (session.images || []).filter(
                 (img) => !idSet.has(img.id)
               ),
+              symlinks: (session.symlinks || []).filter(
+                (sy) => !idSet.has(sy.id)
+              ),
               archives: (session.archives || [])
                 .filter((a) => !idSet.has(a.id))
                 .map((a) => ({
@@ -4610,6 +4934,8 @@ export const useInvestigationStore = create<InvestigationStore>()(
               ...session.notes.map((n) => n.id),
               ...session.goals.map((g) => g.id),
               ...session.flashcards.map((f) => f.id),
+              ...(session.images || []).map((i) => i.id),
+              ...(session.symlinks || []).map((sy) => sy.id),
             ].filter((id) => visibleIds.has(id));
             const validCardIds = new Set(allIds);
             const isCanvasEdge = ({ source, target }: EvidenceEdge) =>
@@ -4913,9 +5239,27 @@ export const useInvestigationStore = create<InvestigationStore>()(
               }
             }
 
-            // 5B. Apply AI-proposed Archive consolidations (collapse dense thematic clusters into Archive folders)
+            // 5B. Apply AI-proposed Archive consolidations (topical summarization folders with moved cards, symlinks, and cloned sources)
             let nextArchives: ArchiveNodeModel[] = [...(session.archives || [])];
+            let nextSources: EvidenceSource[] = [...session.sources];
+            let nextSymlinks: SymlinkNodeModel[] = [...(session.symlinks || [])];
             const archivedMemberIds = new Set<string>();
+            const sourceMap = new Map(session.sources.map((s) => [s.id, s]));
+            const noteIdSet = new Set(session.notes.map((n) => n.id));
+            const goalIdSet = new Set((session.goals || []).map((g) => g.id));
+            const flashcardIdSet = new Set((session.flashcards || []).map((f) => f.id));
+            const imageIdSet = new Set((session.images || []).map((i) => i.id));
+            const archiveIdSet = new Set((session.archives || []).map((a) => a.id));
+
+            const inferTargetKind = (id: string): SymlinkTargetKind | null => {
+              if (sourceMap.has(id)) return "source";
+              if (noteIdSet.has(id)) return "note";
+              if (goalIdSet.has(id)) return "goal";
+              if (flashcardIdSet.has(id)) return "flashcard";
+              if (imageIdSet.has(id)) return "image";
+              if (archiveIdSet.has(id)) return "archive";
+              return null;
+            };
 
             if (
               applyArchives &&
@@ -4923,13 +5267,26 @@ export const useInvestigationStore = create<InvestigationStore>()(
               plan.archives.length > 0
             ) {
               const now = new Date().toISOString();
+              const activeCaseId = get().activeCaseId;
               for (const archPlan of plan.archives) {
                 const members = (archPlan.memberIds || []).filter(
                   (id) => validCardIds.has(id) && !archivedMemberIds.has(id)
                 );
-                if (members.length < 2) continue;
-
                 const memberSet = new Set(members);
+                const symlinkSourceIds = (archPlan.symlinkMemberIds || []).filter(
+                  (id) => validCardIds.has(id) && !memberSet.has(id) && inferTargetKind(id) !== null
+                );
+                const cloneSrcIds = (archPlan.cloneSourceIds || []).filter(
+                  (id) =>
+                    validCardIds.has(id) &&
+                    !memberSet.has(id) &&
+                    !symlinkSourceIds.includes(id) &&
+                    sourceMap.has(id)
+                );
+
+                const totalContained = members.length + symlinkSourceIds.length + cloneSrcIds.length;
+                if (totalContained < 2 || members.length === 0) continue;
+
                 let minX = Infinity;
                 let minY = Infinity;
                 let maxX = -Infinity;
@@ -4948,18 +5305,72 @@ export const useInvestigationStore = create<InvestigationStore>()(
                   }
                 }
 
+                let innerMaxX = 64;
                 if (Number.isFinite(minX) && Number.isFinite(minY)) {
                   for (const mid of members) {
                     const orig = savedCards[mid];
                     if (orig) {
+                      const rx = Math.round(orig.x - minX + 64);
+                      const ry = Math.round(orig.y - minY + 64);
                       nextLayouts[mid] = {
                         ...orig,
                         groupId: undefined,
-                        x: Math.round(orig.x - minX + 64),
-                        y: Math.round(orig.y - minY + 64),
+                        x: rx,
+                        y: ry,
                       };
+                      innerMaxX = Math.max(innerMaxX, rx + orig.width);
                     }
                   }
+                }
+
+                // Spawn symlinked references inside the archive (keeping original cards untouched!)
+                const archiveMemberIds: string[] = [...members];
+                let extraRowY = 64;
+                for (const targetId of symlinkSourceIds) {
+                  const targetKind = inferTargetKind(targetId);
+                  if (!targetKind) continue;
+                  const sym: SymlinkNodeModel = {
+                    id: uid("sym"),
+                    targetCaseId: activeCaseId,
+                    targetId,
+                    targetKind,
+                    createdAt: now,
+                  };
+                  nextSymlinks.push(sym);
+                  archiveMemberIds.push(sym.id);
+                  const origL = absLayouts[targetId] || nextLayouts[targetId];
+                  nextLayouts[sym.id] = {
+                    x: innerMaxX + 72,
+                    y: extraRowY,
+                    width: targetKind === "source" ? 360 : 320,
+                    height: targetKind === "source" ? 260 : 230,
+                    color: origL?.color ?? "lavender",
+                    manuallyMoved: false,
+                  };
+                  extraRowY += (targetKind === "source" ? 260 : 230) + 36;
+                }
+
+                // Clone any requested sources independently into the archive
+                for (const srcId of cloneSrcIds) {
+                  const orig = sourceMap.get(srcId);
+                  if (!orig) continue;
+                  const cloned: EvidenceSource = {
+                    ...JSON.parse(JSON.stringify(orig)),
+                    id: uid("src"),
+                    clippedAt: now,
+                  };
+                  nextSources.push(cloned);
+                  archiveMemberIds.push(cloned.id);
+                  const origL = absLayouts[srcId] || nextLayouts[srcId];
+                  nextLayouts[cloned.id] = {
+                    x: innerMaxX + 72,
+                    y: extraRowY,
+                    width: origL?.width ?? 400,
+                    height: origL?.height ?? 360,
+                    color: origL?.color ?? "white",
+                    manuallyMoved: false,
+                  };
+                  extraRowY += (origL?.height ?? 360) + 36;
                 }
 
                 const newArchId = uid("arch");
@@ -4976,10 +5387,10 @@ export const useInvestigationStore = create<InvestigationStore>()(
 
                 const cleanSummary = (archPlan.summary || archPlan.reason || "")
                   .trim()
-                  .slice(0, 600);
+                  .slice(0, 1200);
                 const summaryHtml = cleanSummary
                   ? `<p>${escapeHtml(cleanSummary)}</p>`
-                  : `<p>Consolidated ${members.length} related items.</p>`;
+                  : `<p>Consolidated ${archiveMemberIds.length} related items.</p>`;
 
                 const boundaryEdges = nextEdges.filter(
                   (e) =>
@@ -4989,12 +5400,12 @@ export const useInvestigationStore = create<InvestigationStore>()(
 
                 const newArch: ArchiveNodeModel = {
                   id: newArchId,
-                  title: (archPlan.title || "Archived Cluster").trim().slice(0, 56),
+                  title: (archPlan.title || "Archived Topic").trim().slice(0, 56),
                   html: summaryHtml,
-                  plainText: cleanSummary || `Consolidated ${members.length} related items.`,
+                  plainText: cleanSummary || `Consolidated ${archiveMemberIds.length} related items.`,
                   outputs,
                   showInheritedOutputs: true,
-                  memberIds: members,
+                  memberIds: archiveMemberIds,
                   parentArchiveId: archiveId,
                   subgoals: [],
                   metadata: {
@@ -5117,6 +5528,8 @@ export const useInvestigationStore = create<InvestigationStore>()(
 
             return {
               ...session,
+              sources: nextSources,
+              symlinks: nextSymlinks,
               groups: nextGroups,
               archives: nextArchives,
               cardLayouts: nextLayouts,

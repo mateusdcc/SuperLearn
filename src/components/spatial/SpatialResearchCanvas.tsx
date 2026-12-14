@@ -59,6 +59,8 @@ import {
   GoalNodeModel,
   HighlightColor,
   ResearchSubgoal,
+  SymlinkNodeModel,
+  SymlinkTargetKind,
 } from "@/types/investigation";
 import {
   extractImageFilesFromDataTransfer,
@@ -80,6 +82,8 @@ import {
   ImageSpatialNode,
   NoteNodeData,
   NoteSpatialNode,
+  SymlinkNodeData,
+  SymlinkSpatialNode,
 } from "./SpatialNodes";
 import { SemanticEdge, SemanticEdgeData } from "./SemanticEdge";
 import {
@@ -93,6 +97,7 @@ import { computeShortestHandles } from "@/lib/shortestHandles";
 import {
   countArchiveTotalItems,
   getArchiveBreadcrumbPath,
+  getCardOwnerArchiveId,
   getVisibleCardIdSet,
   resolveArchiveOutputs,
 } from "@/lib/archiveUtils";
@@ -119,6 +124,7 @@ const nodeTypes = {
   goalCard: GoalChecklistNode,
   flashcardCard: FlashcardStackNode,
   imageCard: ImageSpatialNode,
+  symlinkCard: SymlinkSpatialNode,
   archiveCard: ArchiveSpatialNode,
 };
 
@@ -136,6 +142,7 @@ const EMPTY_ARCHIVES: ArchiveNodeModel[] = [];
 const EMPTY_GOALS: GoalNodeModel[] = [];
 const EMPTY_FLASHCARDS: FlashcardDeckNodeModel[] = [];
 const EMPTY_IMAGES: CanvasImageModel[] = [];
+const EMPTY_SYMLINKS: SymlinkNodeModel[] = [];
 const EMPTY_SUBGOALS: ResearchSubgoal[] = [];
 
 const EDGE_COLORS: Record<EvidenceEdgeKind, string> = {
@@ -175,6 +182,9 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   const images = useInvestigationStore(
     (s) => s.getActiveSession().images ?? EMPTY_IMAGES
   );
+  const symlinks = useInvestigationStore(
+    (s) => s.getActiveSession().symlinks ?? EMPTY_SYMLINKS
+  );
   const archives = useInvestigationStore(
     (s) => s.getActiveSession().archives ?? EMPTY_ARCHIVES
   );
@@ -184,6 +194,14 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   const createImageNode = useInvestigationStore((s) => s.createImageNode);
   const updateImageNode = useInvestigationStore((s) => s.updateImageNode);
   const deleteImageNode = useInvestigationStore((s) => s.deleteImageNode);
+  const cloneSource = useInvestigationStore((s) => s.cloneSource);
+  const createSymlinkNode = useInvestigationStore((s) => s.createSymlinkNode);
+  const deleteSymlinkNode = useInvestigationStore((s) => s.deleteSymlinkNode);
+  const [symlinkPickerTarget, setSymlinkPickerTarget] = useState<{
+    kind: SymlinkTargetKind;
+    nodeId: string;
+    title: string;
+  } | null>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const pendingImagePosRef = useRef<{ x: number; y: number } | null>(null);
   const activeCaseId = useInvestigationStore((s) => s.activeCaseId);
@@ -385,6 +403,112 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       });
     },
     [rf]
+  );
+
+  const handleJumpToSymlinkTarget = useCallback(
+    (symlinkId: string) => {
+      const state = useInvestigationStore.getState();
+      const curSession = state.getActiveSession();
+      const sym = (curSession.symlinks || []).find((x) => x.id === symlinkId);
+      if (!sym) return;
+      const targetSession = state.sessions[sym.targetCaseId];
+      if (!targetSession) {
+        toast.error("Original folder not found");
+        return;
+      }
+      const ownerArchiveId = getCardOwnerArchiveId(
+        sym.targetId,
+        targetSession.archives || []
+      );
+      const scopeChanged =
+        state.activeCaseId !== sym.targetCaseId ||
+        state.activeArchiveId !== ownerArchiveId;
+
+      if (scopeChanged) {
+        navigateWorkspace({
+          caseId: sym.targetCaseId,
+          archiveId: ownerArchiveId,
+          mode: "canvas",
+        });
+      }
+      setSelectedCanvasIds([sym.targetId]);
+      // Wait for React Flow to mount target node if scope changed
+      const delay = scopeChanged ? 90 : 0;
+      window.setTimeout(() => {
+        focusNodeInViewport(sym.targetId);
+      }, delay);
+      toast.info("Jumped to original node");
+    },
+    [focusNodeInViewport, setSelectedCanvasIds]
+  );
+
+  const handleOpenSymlinkTarget = useCallback(
+    (symlinkId: string) => {
+      const state = useInvestigationStore.getState();
+      const curSession = state.getActiveSession();
+      const sym = (curSession.symlinks || []).find((x) => x.id === symlinkId);
+      if (!sym) return;
+      const targetSession = state.sessions[sym.targetCaseId];
+      if (!targetSession) return;
+      const ownerArchiveId = getCardOwnerArchiveId(
+        sym.targetId,
+        targetSession.archives || []
+      );
+      if (
+        state.activeCaseId !== sym.targetCaseId ||
+        state.activeArchiveId !== ownerArchiveId
+      ) {
+        navigateWorkspace({
+          caseId: sym.targetCaseId,
+          archiveId: ownerArchiveId,
+          mode: "canvas",
+        });
+      }
+      if (sym.targetKind === "note") {
+        setSelectedItem({ type: "note", id: sym.targetId });
+      } else if (sym.targetKind === "source") {
+        setSelectedItem({ type: "source", id: sym.targetId });
+      } else if (sym.targetKind === "image") {
+        setSelectedItem({ type: "image", id: sym.targetId });
+      } else if (sym.targetKind === "archive") {
+        setSelectedItem({ type: "archive", id: sym.targetId });
+      } else {
+        handleJumpToSymlinkTarget(symlinkId);
+      }
+    },
+    [handleJumpToSymlinkTarget, setSelectedItem]
+  );
+
+  const handleDeleteSymlink = useCallback(
+    (symlinkId: string) => {
+      deleteSymlinkNode(symlinkId);
+      toast.info("Removed symlink (original preserved)");
+    },
+    [deleteSymlinkNode]
+  );
+
+  const openSymlinkDestinationPicker = useCallback(
+    (kind: SymlinkTargetKind, nodeId: string) => {
+      const s = useInvestigationStore.getState().getActiveSession();
+      const title =
+        kind === "note"
+          ? s.notes.find((n) => n.id === nodeId)?.title
+          : kind === "source"
+            ? s.sources.find((x) => x.id === nodeId)?.title
+            : kind === "goal"
+              ? (s.goals || []).find((g) => g.id === nodeId)?.title
+              : kind === "flashcard"
+                ? (s.flashcards || []).find((f) => f.id === nodeId)?.title
+                : kind === "image"
+                  ? (s.images || []).find((i) => i.id === nodeId)?.title
+                  : (s.archives || []).find((a) => a.id === nodeId)?.title;
+      setSymlinkPickerTarget({
+        kind,
+        nodeId,
+        title: title || "Node",
+      });
+    },
+    []
   );
 
   const handleSpawnLink = useCallback(
@@ -729,6 +853,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         goals,
         flashcards,
         images,
+        symlinks,
         archives,
       } as Parameters<typeof getVisibleCardIdSet>[0],
       activeArchiveId
@@ -975,6 +1100,44 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       });
     }
 
+    // 5C. Universal Symlink Cards
+    for (const sym of symlinks || []) {
+      if (!visibleIds.has(sym.id)) continue;
+      const l = layouts[sym.id] || {
+        x: 240,
+        y: 220,
+        width: 320,
+        height: 230,
+        color: "lavender" as const,
+      };
+      const validParent =
+        l.groupId && groupIds.has(l.groupId) ? l.groupId : undefined;
+      out.push({
+        id: sym.id,
+        type: "symlinkCard",
+        parentId: validParent,
+        position: { x: l.x, y: l.y },
+        selected: selectedIds.has(sym.id),
+        style: {
+          width: l.width,
+          height: l.collapsed ? 52 : l.height,
+          zIndex: selectedIds.has(sym.id) ? 21 : 11,
+        },
+        data: {
+          symlink: sym,
+          color: l.color,
+          collapsed: l.collapsed,
+          isConnectSource: connectFromCardId === sym.id,
+          vaultPath: activeVaultPath,
+          onJumpToOriginal: handleJumpToSymlinkTarget,
+          onOpenOriginal: handleOpenSymlinkTarget,
+          onCycleColor: cycleCardColor,
+          onToggleCollapse: handleToggleCollapse,
+          onDelete: handleDeleteSymlink,
+        } as SymlinkNodeData,
+      });
+    }
+
     // 6. Collapsible Archival Summarization Nodes
     for (const arch of archives) {
       if (!visibleIds.has(arch.id)) continue;
@@ -1037,8 +1200,13 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     goals,
     flashcards,
     images,
+    symlinks,
     archives,
     activeArchiveId,
+    activeVaultPath,
+    handleJumpToSymlinkTarget,
+    handleOpenSymlinkTarget,
+    handleDeleteSymlink,
     cardLayouts,
     selectedCanvasIds,
     connectFromCardId,
@@ -1448,6 +1616,13 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
           y: e.clientY,
           nodeId: node.id,
         });
+      } else if (node.type === "symlinkCard") {
+        setContextMenu({
+          kind: "symlink",
+          x: e.clientX,
+          y: e.clientY,
+          nodeId: node.id,
+        });
       } else if (node.type === "archiveCard") {
         setContextMenu({
           kind: "archive",
@@ -1621,6 +1796,25 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         const clone = duplicateFieldNote(noteId);
         if (clone) toast.success(`Duplicated "${clone.title}"`);
       },
+      onCloneSource: (sourceId) => {
+        const cloned = cloneSource(sourceId);
+        if (cloned) {
+          toast.success(`Cloned source "${cloned.title}"`);
+          focusNodeInViewport(cloned.id);
+        }
+      },
+      onCreateSymlinkHere: (kind, nodeId) => {
+        const sym = createSymlinkNode(kind, nodeId);
+        if (sym) {
+          toast.success("Created symlink on canvas");
+          focusNodeInViewport(sym.id);
+        }
+      },
+      onSymlinkToFolder: (kind, nodeId) => {
+        openSymlinkDestinationPicker(kind, nodeId);
+      },
+      onJumpToSymlinkTarget: (symlinkId) => handleJumpToSymlinkTarget(symlinkId),
+      onOpenSymlinkTarget: (symlinkId) => handleOpenSymlinkTarget(symlinkId),
       onAddGoalSubItem: (goalId) => {
         addGoalItem(goalId, "New sub-question");
         toast.success("Added sub-question");
@@ -1640,7 +1834,11 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         else if (kind === "note") deleteFieldNote(id);
         else if (kind === "flashcard") deleteFlashcardDeck(id);
         else if (kind === "image") deleteImageNode(id);
-        else deleteGoalNode(id);
+        else if (kind === "symlink") {
+          deleteSymlinkNode(id);
+          toast.info("Removed symlink (original preserved)");
+          return;
+        } else deleteGoalNode(id);
         toast.info("Deleted card");
       },
       onDeleteMulti: (ids) => {
@@ -1762,6 +1960,12 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       setCardColor,
       handleToggleCollapse,
       duplicateFieldNote,
+      cloneSource,
+      createSymlinkNode,
+      openSymlinkDestinationPicker,
+      handleJumpToSymlinkTarget,
+      handleOpenSymlinkTarget,
+      deleteSymlinkNode,
       handleCollapseIntoArchive,
       handleZoomIntoArchive,
       handleOpenArchiveEditor,
@@ -2108,6 +2312,9 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         } else if ((images || []).some((img) => img.id === id)) {
           e.preventDefault();
           handleOpenImageInspector(id);
+        } else if ((symlinks || []).some((sy) => sy.id === id)) {
+          e.preventDefault();
+          handleJumpToSymlinkTarget(id);
         } else if (archives.some((a) => a.id === id)) {
           e.preventDefault();
           handleOpenArchiveEditor(id);
@@ -2148,6 +2355,9 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
           } else if ((images || []).some((img) => img.id === id)) {
             deleteImageNode(id);
             toast.info("Deleted image");
+          } else if ((symlinks || []).some((sy) => sy.id === id)) {
+            deleteSymlinkNode(id);
+            toast.info("Removed symlink (original preserved)");
           }
           setSelectedCanvasIds([]);
         }
@@ -2189,8 +2399,13 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     goals,
     flashcards,
     images,
+    symlinks,
     archives,
     activeArchiveId,
+    activeVaultPath,
+    handleJumpToSymlinkTarget,
+    handleOpenSymlinkTarget,
+    handleDeleteSymlink,
     handleCollapseIntoArchive,
     handleOpenArchiveEditor,
     subgoals,
@@ -2898,8 +3113,125 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
             onClose={() => setContextMenu(null)}
             actions={contextMenuActions}
           />
+
+          {/* Symlink Destination Picker Modal */}
+          {symlinkPickerTarget && (
+            <SymlinkDestinationModal
+              targetTitle={symlinkPickerTarget.title}
+              onClose={() => setSymlinkPickerTarget(null)}
+              onPick={(destCaseId, destArchiveId, destLabel) => {
+                const created = createSymlinkNode(
+                  symlinkPickerTarget.kind,
+                  symlinkPickerTarget.nodeId,
+                  {
+                    targetCaseId: activeCaseId,
+                    destCaseId,
+                    destArchiveId,
+                  }
+                );
+                setSymlinkPickerTarget(null);
+                if (created) {
+                  toast.success(`Symlinked "${symlinkPickerTarget.title}" into ${destLabel}`);
+                }
+              }}
+            />
+          )}
         </>
       )}
+    </div>
+  );
+}
+
+function SymlinkDestinationModal({
+  targetTitle,
+  onClose,
+  onPick,
+}: {
+  targetTitle: string;
+  onClose: () => void;
+  onPick: (destCaseId: string, destArchiveId: string | null, destLabel: string) => void;
+}) {
+  const cases = useInvestigationStore((s) => s.cases);
+  const sessions = useInvestigationStore((s) => s.sessions);
+  const activeCaseId = useInvestigationStore((s) => s.activeCaseId);
+  const activeArchiveId = useInvestigationStore((s) => s.activeArchiveId);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-xs"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="w-full max-w-md overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-2xl">
+        <div className="flex items-center justify-between border-b border-zinc-200 px-4 py-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <Link2 className="h-4 w-4 shrink-0 text-indigo-600" />
+            <div className="min-w-0">
+              <h3 className="truncate text-sm font-semibold text-zinc-900">
+                Symlink to Folder or Archive
+              </h3>
+              <p className="truncate text-[11px] text-zinc-500">
+                Create a live pointer to &ldquo;{targetTitle}&rdquo;
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-md p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="max-h-80 space-y-1 overflow-y-auto p-3">
+          {cases.map((c) => {
+            const sess = sessions[c.id];
+            const archs = sess?.archives || [];
+            const isCurRoot = c.id === activeCaseId && activeArchiveId === null;
+            return (
+              <div key={c.id} className="space-y-0.5">
+                <button
+                  type="button"
+                  onClick={() => onPick(c.id, null, c.title)}
+                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-800 transition-colors hover:bg-indigo-50 hover:text-indigo-900"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <FolderPlus className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                    <span className="truncate">{c.title}</span>
+                  </span>
+                  {isCurRoot && (
+                    <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-500">
+                      Current
+                    </span>
+                  )}
+                </button>
+                {archs.map((a) => {
+                  const isCurArch = c.id === activeCaseId && activeArchiveId === a.id;
+                  return (
+                    <button
+                      key={a.id}
+                      type="button"
+                      onClick={() => onPick(c.id, a.id, `${c.title} / ${a.title}`)}
+                      className="flex w-full items-center justify-between rounded-lg py-1.5 pr-2.5 pl-7 text-left text-xs text-zinc-700 transition-colors hover:bg-indigo-50 hover:text-indigo-900"
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <Archive className="h-3 w-3 shrink-0 text-amber-600" />
+                        <span className="truncate">{a.title}</span>
+                      </span>
+                      {isCurArch && (
+                        <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-500">
+                          Current
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })}
+        </div>
+      </div>
     </div>
   );
 }
@@ -2911,7 +3243,8 @@ function seedCardBounds(node: Node): Node {
     node.type !== "browserCard" &&
     node.type !== "noteCard" &&
     node.type !== "flashcardCard" &&
-    node.type !== "imageCard"
+    node.type !== "imageCard" &&
+    node.type !== "symlinkCard"
   ) {
     return node;
   }

@@ -4,8 +4,10 @@ import {
   ArrowLeftRight,
   ArrowRight,
   Check,
+  Copy,
   Globe,
   Layers,
+  Link2,
   Loader2,
   Plus,
   RefreshCw,
@@ -380,7 +382,7 @@ function AiOrganizeDialogBody({ onApplied }: AiOrganizeDialogProps) {
             <CapToggle
               active={capabilities.allowArchive}
               icon={<Archive className="h-3 w-3" />}
-              label="Archive clusters"
+              label="Summarize into archives"
               onClick={() => toggleCap("allowArchive")}
             />
           </div>
@@ -581,12 +583,12 @@ function AiOrganizeDialogBody({ onApplied }: AiOrganizeDialogProps) {
                 </div>
               )}
 
-              {/* 3B. Proposed Archive Consolidations */}
+              {/* 3B. Proposed Topical Summarization Archives */}
               {plan.archives && plan.archives.length > 0 && (
-                <div className="space-y-1.5">
+                <div className="space-y-1.5" data-testid="ai-organize-archives-list">
                   <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-amber-800">
                     <Archive className="h-3 w-3" />
-                    Archive Clusters into Folders ({approvedArchiveCount}/
+                    Topical Summarization Archives ({approvedArchiveCount}/
                     {plan.archives.length})
                   </h3>
                   {plan.archives.map((arch, idx) => {
@@ -594,21 +596,86 @@ function AiOrganizeDialogBody({ onApplied }: AiOrganizeDialogProps) {
                     const memberNames = arch.memberIds
                       .map((id) => titleById.get(id) || id)
                       .join(", ");
+                    const symlinkNames = (arch.symlinkMemberIds || [])
+                      .map((id) => titleById.get(id) || id);
+                    const cloneNames = (arch.cloneSourceIds || [])
+                      .map((id) => titleById.get(id) || id);
+                    const countParts = [
+                      `${arch.memberIds.length} archived`,
+                      ...(symlinkNames.length > 0 ? [`+${symlinkNames.length} symlinked`] : []),
+                      ...(cloneNames.length > 0 ? [`+${cloneNames.length} cloned`] : []),
+                    ];
                     return (
-                      <PlanCheckRow
+                      <button
                         key={`${arch.title}-${idx}`}
-                        checked={checked}
-                        tone="amber"
-                        onToggle={() =>
+                        type="button"
+                        role="checkbox"
+                        aria-checked={checked}
+                        data-testid={`ai-archive-proposal-${idx}`}
+                        onClick={() =>
                           toggleSetItem(setDisabledArchiveIdxs, idx)
                         }
-                        title={`${arch.title} (${arch.memberIds.length} items)`}
-                        subtitle={`${arch.reason} · Cards: ${memberNames}${
-                          arch.outputs.length
-                            ? ` · Outputs: ${arch.outputs.join(", ")}`
-                            : ""
-                        }`}
-                      />
+                        className={cn(
+                          "flex w-full items-start gap-2.5 rounded-lg border border-amber-200/80 bg-amber-50/45 px-2.5 py-2 text-left transition-opacity",
+                          !checked && "opacity-45"
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors",
+                            checked
+                              ? "border-zinc-900 bg-zinc-900 text-white"
+                              : "border-zinc-300 bg-white"
+                          )}
+                        >
+                          {checked && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                        </span>
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <p className="truncate text-xs font-semibold text-zinc-900">
+                              {arch.title}
+                            </p>
+                            <span className="font-mono text-[10px] text-amber-800">
+                              {countParts.join(" · ")}
+                            </span>
+                          </div>
+                          {arch.summary && (
+                            <p className="rounded-md border border-amber-200/60 bg-white/80 px-2 py-1.5 text-[11px] leading-relaxed text-zinc-700">
+                              {arch.summary}
+                            </p>
+                          )}
+                          <div className="space-y-0.5 text-[10.5px] text-zinc-500">
+                            <p>
+                              <span className="font-medium text-zinc-700">Bundled:</span>{" "}
+                              {memberNames}
+                            </p>
+                            {symlinkNames.length > 0 && (
+                              <p className="flex items-start gap-1 text-indigo-700">
+                                <Link2 className="mt-0.5 h-3 w-3 shrink-0" />
+                                <span>
+                                  <span className="font-medium">Symlinked (kept on canvas):</span>{" "}
+                                  {symlinkNames.join(", ")}
+                                </span>
+                              </p>
+                            )}
+                            {cloneNames.length > 0 && (
+                              <p className="flex items-start gap-1 text-sky-700">
+                                <Copy className="mt-0.5 h-3 w-3 shrink-0" />
+                                <span>
+                                  <span className="font-medium">Cloned sources:</span>{" "}
+                                  {cloneNames.join(", ")}
+                                </span>
+                              </p>
+                            )}
+                            {arch.outputs.length > 0 && (
+                              <p>
+                                <span className="font-medium text-zinc-700">Outputs:</span>{" "}
+                                {arch.outputs.join(" · ")}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      </button>
                     );
                   })}
                 </div>

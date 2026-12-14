@@ -7,7 +7,7 @@ import type {
 export interface ArchiveMentionCandidate {
   id: string;
   title: string;
-  kind: "source" | "note" | "goal" | "flashcard" | "image" | "archive";
+  kind: "source" | "note" | "goal" | "flashcard" | "image" | "archive" | "symlink";
   viaArchiveTitle?: string;
 }
 
@@ -85,6 +85,7 @@ export function collectArchiveMentionCandidates(
   const goalById = new Map((session.goals || []).map((g) => [g.id, g]));
   const fcById = new Map((session.flashcards || []).map((f) => [f.id, f]));
   const imgById = new Map((session.images || []).map((img) => [img.id, img]));
+  const symById = new Map((session.symlinks || []).map((sym) => [sym.id, sym]));
 
   const out: ArchiveMentionCandidate[] = [];
   const seenIds = new Set<string>([root.id]);
@@ -140,6 +141,25 @@ export function collectArchiveMentionCandidates(
           id: img.id,
           title: img.title,
           kind: "image",
+          viaArchiveTitle: viaTitle,
+        });
+        continue;
+      }
+      const sym = symById.get(mid);
+      if (sym) {
+        const resolvedTitle =
+          sym.alias ||
+          sourceById.get(sym.targetId)?.title ||
+          noteById.get(sym.targetId)?.title ||
+          goalById.get(sym.targetId)?.title ||
+          fcById.get(sym.targetId)?.title ||
+          imgById.get(sym.targetId)?.title ||
+          archiveById.get(sym.targetId)?.title ||
+          "Symlink";
+        out.push({
+          id: sym.id,
+          title: resolvedTitle,
+          kind: "symlink",
           viaArchiveTitle: viaTitle,
         });
         continue;
@@ -243,6 +263,7 @@ export function getVisibleCardIdSet(
   for (const g of session.goals || []) if (!hiddenInsideArchive.has(g.id)) rootIds.add(g.id);
   for (const f of session.flashcards || []) if (!hiddenInsideArchive.has(f.id)) rootIds.add(f.id);
   for (const img of session.images || []) if (!hiddenInsideArchive.has(img.id)) rootIds.add(img.id);
+  for (const sym of session.symlinks || []) if (!hiddenInsideArchive.has(sym.id)) rootIds.add(sym.id);
   for (const a of archives) if (!hiddenInsideArchive.has(a.id)) rootIds.add(a.id);
   return rootIds;
 }

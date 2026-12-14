@@ -724,6 +724,7 @@ pub fn sync_vault_to_disk(
                 "goals": session.get("goals").unwrap_or(&json!([])),
                 "flashcards": session.get("flashcards").unwrap_or(&json!([])),
                 "images": session.get("images").unwrap_or(&json!([])),
+                "symlinks": session.get("symlinks").unwrap_or(&json!([])),
                 "cardLayouts": session.get("cardLayouts").unwrap_or(&json!({})),
                 "lastUpdated": session.get("lastUpdated").unwrap_or(&Value::Null),
             });

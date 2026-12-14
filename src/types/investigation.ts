@@ -182,6 +182,24 @@ export interface CanvasImageModel {
   createdAt: string;
 }
 
+export type SymlinkTargetKind =
+  | "note"
+  | "source"
+  | "goal"
+  | "flashcard"
+  | "image"
+  | "archive";
+
+export interface SymlinkNodeModel {
+  id: string;
+  targetCaseId: string;
+  targetId: string;
+  targetKind: SymlinkTargetKind;
+  /** Optional custom alias; defaults to live target title */
+  alias?: string;
+  createdAt: string;
+}
+
 export interface VaultRegistryEntry {
   id: string;
   name: string;
@@ -312,6 +330,7 @@ export interface CaseDefinition {
   starterGoals?: GoalNodeModel[];
   starterFlashcards?: FlashcardDeckNodeModel[];
   starterImages?: CanvasImageModel[];
+  starterSymlinks?: SymlinkNodeModel[];
   starterEdges: EvidenceEdge[];
   starterGroups?: CanvasGroup[];
   starterLayouts?: Record<string, CanvasCardLayout>;
@@ -327,6 +346,7 @@ export interface CaseSessionState {
   goals: GoalNodeModel[];
   flashcards: FlashcardDeckNodeModel[];
   images: CanvasImageModel[];
+  symlinks: SymlinkNodeModel[];
   archives: ArchiveNodeModel[];
   edges: EvidenceEdge[];
   groups: CanvasGroup[];
@@ -442,6 +462,10 @@ export interface AiOrganizeArchivePlan {
   summary: string;
   outputs: string[];
   memberIds: string[];
+  /** Optional shared card IDs to include inside the archive as live symlinks (keeping originals in place) */
+  symlinkMemberIds?: string[];
+  /** Optional source IDs to clone independently inside the archive (keeping originals in place) */
+  cloneSourceIds?: string[];
   reason: string;
 }
 

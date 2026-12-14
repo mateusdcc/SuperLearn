@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   ArrowRight,
+  ArrowUpRight,
   ChevronDown,
   Copy,
   ExternalLink,
@@ -40,6 +41,7 @@ import {
   CanvasCursorMode,
   CardColor,
   EvidenceEdgeKind,
+  SymlinkTargetKind,
 } from "@/types/investigation";
 import { cn } from "@/lib/utils";
 
@@ -51,6 +53,7 @@ export type ContextMenuTarget =
   | { kind: "flashcard"; x: number; y: number; nodeId: string }
   | { kind: "image"; x: number; y: number; nodeId: string }
   | { kind: "archive"; x: number; y: number; nodeId: string }
+  | { kind: "symlink"; x: number; y: number; nodeId: string }
   | { kind: "group"; x: number; y: number; groupId: string }
   | { kind: "edge"; x: number; y: number; edgeId: string }
   | { kind: "multi"; x: number; y: number; nodeIds: string[] };
@@ -114,6 +117,11 @@ export interface CanvasContextMenuActions {
   onToggleCollapse: (nodeId: string) => void;
   onZoomToNode: (nodeId: string) => void;
   onDuplicateNote: (noteId: string) => void;
+  onCloneSource: (sourceId: string) => void;
+  onCreateSymlinkHere: (kind: SymlinkTargetKind, nodeId: string) => void;
+  onSymlinkToFolder: (kind: SymlinkTargetKind, nodeId: string) => void;
+  onJumpToSymlinkTarget: (symlinkId: string) => void;
+  onOpenSymlinkTarget: (symlinkId: string) => void;
   onAddGoalSubItem: (goalId: string) => void;
   onAddFlashcardCard: (deckId: string) => void;
   onOpenFlashcardsTab: () => void;
@@ -123,7 +131,7 @@ export interface CanvasContextMenuActions {
   onAddArchiveOutputQuick: (archiveId: string) => void;
   onUnarchive: (archiveId: string) => void;
   onDeleteNode: (
-    kind: "browser" | "note" | "goal" | "flashcard" | "image",
+    kind: "browser" | "note" | "goal" | "flashcard" | "image" | "symlink",
     id: string
   ) => void;
   onDeleteMulti: (ids: string[]) => void;
@@ -450,6 +458,25 @@ export function CanvasContextMenu({
               />
             )}
             <MenuItem
+              icon={<Copy className="h-3.5 w-3.5 text-zinc-500" />}
+              label="Clone source"
+              onClick={() => run(() => actions.onCloneSource(target.nodeId))}
+            />
+            <MenuItem
+              icon={<Link2 className="h-3.5 w-3.5 text-indigo-600" />}
+              label="Create symlink here"
+              onClick={() =>
+                run(() => actions.onCreateSymlinkHere("source", target.nodeId))
+              }
+            />
+            <MenuItem
+              icon={<FolderPlus className="h-3.5 w-3.5 text-indigo-600" />}
+              label="Symlink to folder / archive…"
+              onClick={() =>
+                run(() => actions.onSymlinkToFolder("source", target.nodeId))
+              }
+            />
+            <MenuItem
               icon={<ChevronDown className="h-3.5 w-3.5 text-zinc-500" />}
               label={meta.collapsed ? "Expand card" : "Collapse card"}
               shortcut="M"
@@ -554,6 +581,20 @@ export function CanvasContextMenu({
               onClick={() => run(() => actions.onDuplicateNote(target.nodeId))}
             />
             <MenuItem
+              icon={<Link2 className="h-3.5 w-3.5 text-indigo-600" />}
+              label="Create symlink here"
+              onClick={() =>
+                run(() => actions.onCreateSymlinkHere("note", target.nodeId))
+              }
+            />
+            <MenuItem
+              icon={<FolderPlus className="h-3.5 w-3.5 text-indigo-600" />}
+              label="Symlink to folder / archive…"
+              onClick={() =>
+                run(() => actions.onSymlinkToFolder("note", target.nodeId))
+              }
+            />
+            <MenuItem
               icon={<ChevronDown className="h-3.5 w-3.5 text-zinc-500" />}
               label={meta.collapsed ? "Expand note" : "Collapse note"}
               shortcut="M"
@@ -631,6 +672,20 @@ export function CanvasContextMenu({
               />
             )}
             <MenuItem
+              icon={<Link2 className="h-3.5 w-3.5 text-indigo-600" />}
+              label="Create symlink here"
+              onClick={() =>
+                run(() => actions.onCreateSymlinkHere("goal", target.nodeId))
+              }
+            />
+            <MenuItem
+              icon={<FolderPlus className="h-3.5 w-3.5 text-indigo-600" />}
+              label="Symlink to folder / archive…"
+              onClick={() =>
+                run(() => actions.onSymlinkToFolder("goal", target.nodeId))
+              }
+            />
+            <MenuItem
               icon={<ZoomIn className="h-3.5 w-3.5 text-zinc-500" />}
               label="Zoom to goal"
               shortcut="Z"
@@ -701,6 +756,20 @@ export function CanvasContextMenu({
                 onClick={() => run(() => actions.onGroupIds([target.nodeId]))}
               />
             )}
+            <MenuItem
+              icon={<Link2 className="h-3.5 w-3.5 text-indigo-600" />}
+              label="Create symlink here"
+              onClick={() =>
+                run(() => actions.onCreateSymlinkHere("flashcard", target.nodeId))
+              }
+            />
+            <MenuItem
+              icon={<FolderPlus className="h-3.5 w-3.5 text-indigo-600" />}
+              label="Symlink to folder / archive…"
+              onClick={() =>
+                run(() => actions.onSymlinkToFolder("flashcard", target.nodeId))
+              }
+            />
             <MenuItem
               icon={<Archive className="h-3.5 w-3.5 text-amber-700" />}
               label="Collapse into Archive note"
@@ -776,6 +845,20 @@ export function CanvasContextMenu({
               />
             )}
             <MenuItem
+              icon={<Link2 className="h-3.5 w-3.5 text-indigo-600" />}
+              label="Create symlink here"
+              onClick={() =>
+                run(() => actions.onCreateSymlinkHere("image", target.nodeId))
+              }
+            />
+            <MenuItem
+              icon={<FolderPlus className="h-3.5 w-3.5 text-indigo-600" />}
+              label="Symlink to folder / archive…"
+              onClick={() =>
+                run(() => actions.onSymlinkToFolder("image", target.nodeId))
+              }
+            />
+            <MenuItem
               icon={<ChevronDown className="h-3.5 w-3.5 text-zinc-500" />}
               label={meta.collapsed ? "Expand image" : "Collapse image"}
               shortcut="M"
@@ -842,6 +925,20 @@ export function CanvasContextMenu({
           />
           <MenuDivider />
           <MenuItem
+            icon={<Link2 className="h-3.5 w-3.5 text-indigo-600" />}
+            label="Create symlink here"
+            onClick={() =>
+              run(() => actions.onCreateSymlinkHere("archive", target.nodeId))
+            }
+          />
+          <MenuItem
+            icon={<FolderPlus className="h-3.5 w-3.5 text-indigo-600" />}
+            label="Symlink to folder / archive…"
+            onClick={() =>
+              run(() => actions.onSymlinkToFolder("archive", target.nodeId))
+            }
+          />
+          <MenuItem
             icon={<Archive className="h-3.5 w-3.5 text-amber-700" />}
             label="Nest inside parent Archive"
             shortcut="⇧G"
@@ -864,6 +961,86 @@ export function CanvasContextMenu({
           />
         </>
       )}
+
+      {/* 4d. UNIVERSAL SYMLINK NODE */}
+      {target.kind === "symlink" && (() => {
+        const meta = actions.getNodeMeta(target.nodeId);
+        return (
+          <>
+            <MenuItem
+              icon={<ArrowUpRight className="h-3.5 w-3.5 text-indigo-600" />}
+              label="Jump to original node"
+              shortcut="↵"
+              onClick={() =>
+                run(() => actions.onJumpToSymlinkTarget(target.nodeId))
+              }
+            />
+            <MenuItem
+              icon={<Maximize2 className="h-3.5 w-3.5 text-zinc-500" />}
+              label="Open original in inspector"
+              onClick={() =>
+                run(() => actions.onOpenSymlinkTarget(target.nodeId))
+              }
+            />
+            <MenuDivider />
+            <MenuItem
+              icon={<ArrowRight className="h-3.5 w-3.5 text-emerald-600" />}
+              label="Chain follow-up note"
+              shortcut="Tab"
+              onClick={() => run(() => actions.onChainForward(target.nodeId))}
+            />
+            <MenuItem
+              icon={<Link2 className="h-3.5 w-3.5 text-zinc-500" />}
+              label="Link to another card..."
+              shortcut="L"
+              onClick={() => run(() => actions.onStartLinkMode(target.nodeId))}
+            />
+            <MenuDivider />
+            <ColorRow
+              active={meta.color}
+              onPick={(c) => run(() => actions.onSetColor([target.nodeId], c))}
+            />
+            {meta.inGroup ? (
+              <MenuItem
+                icon={<FolderMinus className="h-3.5 w-3.5 text-zinc-500" />}
+                label="Remove from section"
+                onClick={() =>
+                  run(() => actions.onRemoveFromGroup(target.nodeId))
+                }
+              />
+            ) : (
+              <MenuItem
+                icon={<FolderPlus className="h-3.5 w-3.5 text-zinc-500" />}
+                label="Wrap in section group"
+                shortcut="G"
+                onClick={() => run(() => actions.onGroupIds([target.nodeId]))}
+              />
+            )}
+            <MenuItem
+              icon={<ChevronDown className="h-3.5 w-3.5 text-zinc-500" />}
+              label={meta.collapsed ? "Expand symlink" : "Collapse symlink"}
+              shortcut="M"
+              onClick={() => run(() => actions.onToggleCollapse(target.nodeId))}
+            />
+            <MenuItem
+              icon={<ZoomIn className="h-3.5 w-3.5 text-zinc-500" />}
+              label="Zoom to symlink"
+              shortcut="Z"
+              onClick={() => run(() => actions.onZoomToNode(target.nodeId))}
+            />
+            <MenuDivider />
+            <MenuItem
+              danger
+              icon={<Trash2 className="h-3.5 w-3.5" />}
+              label="Remove symlink (keeps original)"
+              shortcut="⌫"
+              onClick={() =>
+                run(() => actions.onDeleteNode("symlink", target.nodeId))
+              }
+            />
+          </>
+        );
+      })()}
 
       {/* 5. HEPTABASE SECTION GROUP FRAME */}
       {target.kind === "group" && (() => {

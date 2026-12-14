@@ -52,9 +52,9 @@ export const AI_ORGANIZE_MODES: AiOrganizeModeMeta[] = [
   {
     id: "archive-distill",
     label: "Archive & Distill",
-    shortDesc: "Consolidate dense subtopics into Archive folders with summaries",
+    shortDesc: "Bundle topic notes + sources into summarized Archive folders (with symlinks)",
     guidance:
-      "Actively identify groups of related notes and sources belonging to distinct subtopics and consolidate them into collapsible Archive folder nodes with crisp synthesized summaries and 2-4 output ports so the top-level canvas becomes compact and scannable.",
+      "Identify distinct domain subtopics across sources and notes (e.g., 'Bipolarity & Sleep', 'Genetics & Heritability') and bundle each topic into a summarization Archive containing its notes, sources, a genuine multi-sentence synthesis summary, and 2-4 takeaway outputs. Use symlinkMemberIds for shared sources/notes needed in multiple places. NEVER archive by generic card type or workflow stage like 'Personal Synthesis' or 'Active Recall'.",
     preset: {
       allowDeleteEdges: true,
       allowMoveEdges: true,
@@ -448,7 +448,189 @@ function inferSemanticRelation(
   };
 }
 
+function isGenericStageTitle(title: string): boolean {
+  const clean = title.trim().toLowerCase();
+  if (!clean) return true;
+  return (
+    /^(personal synthesis|primary sources|active recall|questions & concept|research goals|unlinked|notes|sources|flashcards|goals|section|cluster|misc|untitled|archived cluster|overview|inbox|staging)\b/.test(
+      clean
+    ) ||
+    /\b(personal synthesis|active recall|primary sources|drills|reading tier|stage \d+)\b/.test(
+      clean
+    )
+  );
+}
+
+function titleCaseToken(token: string): string {
+  if (/^[A-Z0-9-]{2,}$/.test(token)) return token;
+  if (token.length <= 2) return token.toUpperCase();
+  return token.charAt(0).toUpperCase() + token.slice(1);
+}
+
+function extractSentences(raw: string): string[] {
+  return raw
+    .replace(/\s+/g, " ")
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(
+      (s) =>
+        s.length >= 24 &&
+        s.length <= 240 &&
+        !/^(click|press|tip:|http|www\.|open |write )/i.test(s)
+    );
+}
+
+function deriveTopicTitle(
+  cluster: CardDigest[],
+  docFreq: Map<string, number>,
+  totalDocs: number,
+  caseTitle?: string
+): string {
+  const caseWords = new Set(tokenize(caseTitle || ""));
+  const scores = new Map<string, number>();
+  const cardCoverage = new Map<string, number>();
+
+  for (const card of cluster) {
+    const seenInCard = new Set<string>();
+    for (const [term, count] of card.termFreq) {
+      if (term.length < 3) continue;
+      // Downweight words that are just the overall board title so subtopics stay specific
+      const boardPenalty = caseWords.has(term) ? 0.35 : 1;
+      const idf = Math.log(1 + (totalDocs + 1) / (1 + (docFreq.get(term) || 1)));
+      scores.set(term, (scores.get(term) || 0) + count * idf * boardPenalty);
+      if (!seenInCard.has(term)) {
+        seenInCard.add(term);
+        cardCoverage.set(term, (cardCoverage.get(term) || 0) + 1);
+      }
+    }
+  }
+
+  const ranked = Array.from(scores.entries())
+    .map(([term, score]) => ({
+      term,
+      coverage: cardCoverage.get(term) || 1,
+      score: score * (1 + ((cardCoverage.get(term) || 1) - 1) * 0.85),
+    }))
+    .sort((a, b) => b.score - a.score);
+
+  const topTerms = ranked
+    .filter((r) => r.coverage >= 2 || ranked.length <= 2)
+    .slice(0, 2)
+    .map((r) => titleCaseToken(r.term));
+
+  if (topTerms.length >= 2) {
+    return `${topTerms[0]} & ${topTerms[1]}`;
+  }
+  if (topTerms.length === 1) {
+    const second = ranked.find((r) => titleCaseToken(r.term) !== topTerms[0]);
+    if (second) return `${topTerms[0]} & ${titleCaseToken(second.term)}`;
+    return `${topTerms[0]} Synthesis`;
+  }
+
+  const anchor = cluster.find((c) => c.kind === "browser" || c.kind === "note") || cluster[0];
+  return (anchor?.title || "Topic").slice(0, 42);
+}
+
+function synthesizeTopicalArchive(
+  topicTitle: string,
+  movedCards: CardDigest[],
+  symlinkedCards: CardDigest[],
+  clonedSources: CardDigest[],
+  session: CaseSessionState
+): { summary: string; outputs: string[] } {
+  const allCards = [...movedCards, ...symlinkedCards, ...clonedSources];
+  const noteById = new Map(session.notes.map((n) => [n.id, n]));
+  const srcById = new Map(session.sources.map((s) => [s.id, s]));
+
+  const noteCards = allCards.filter((c) => c.kind === "note");
+  const sourceCards = allCards.filter(
+    (c) => c.kind === "browser" || c.kind === "stacked-web"
+  );
+
+  // Extract the strongest informative sentences from notes first, then source userNotes / excerpts
+  const summarySentences: string[] = [];
+  const seenSent = new Set<string>();
+  const pushSentence = (s: string) => {
+    const clean = s.replace(/\s+/g, " ").trim();
+    const key = clean.toLowerCase().slice(0, 48);
+    if (clean.length < 20 || seenSent.has(key)) return;
+    seenSent.add(key);
+    summarySentences.push(clean);
+  };
+
+  for (const nc of noteCards) {
+    const note = noteById.get(nc.id);
+    if (!note) continue;
+    const sents = extractSentences(note.plainText || "");
+    if (sents[0]) pushSentence(sents[0]);
+    if (summarySentences.length >= 2) break;
+  }
+
+  for (const sc of sourceCards) {
+    const src = srcById.get(sc.id);
+    if (!src) continue;
+    const candidate = src.userNote?.trim() || src.excerpt || "";
+    const sents = extractSentences(candidate);
+    if (sents[0]) pushSentence(sents[0]);
+    if (summarySentences.length >= 3) break;
+  }
+
+  const countsDesc: string[] = [];
+  if (noteCards.length > 0) {
+    countsDesc.push(`${noteCards.length} note${noteCards.length === 1 ? "" : "s"}`);
+  }
+  if (sourceCards.length > 0) {
+    countsDesc.push(`${sourceCards.length} source${sourceCards.length === 1 ? "" : "s"}`);
+  }
+  const otherCount = allCards.length - noteCards.length - sourceCards.length;
+  if (otherCount > 0) {
+    countsDesc.push(`${otherCount} related card${otherCount === 1 ? "" : "s"}`);
+  }
+
+  const lead = `Summary of ${topicTitle} (${countsDesc.join(" + ")}${
+    symlinkedCards.length > 0
+      ? `, including ${symlinkedCards.length} symlinked reference${symlinkedCards.length === 1 ? "" : "s"}`
+      : ""
+  }):`;
+
+  const body =
+    summarySentences.length > 0
+      ? `${lead} ${summarySentences.slice(0, 3).join(" ")}`
+      : `${lead} Brings together ${allCards
+          .map((c) => c.title)
+          .slice(0, 4)
+          .join(", ")} into a single topical reference.`;
+
+  // Derive concise takeaway outputs (prefer note titles / first clauses over generic labels)
+  const outputs: string[] = [];
+  const seenOut = new Set<string>();
+  const addOut = (raw: string) => {
+    const clean = raw.replace(/\s+/g, " ").trim().slice(0, 46);
+    if (!clean || seenOut.has(clean.toLowerCase())) return;
+    seenOut.add(clean.toLowerCase());
+    outputs.push(clean);
+  };
+
+  for (const nc of noteCards) {
+    if (outputs.length >= 3) break;
+    addOut(nc.title);
+  }
+  for (const sc of sourceCards) {
+    if (outputs.length >= 4) break;
+    addOut(sc.title);
+  }
+  if (outputs.length === 0) {
+    addOut(`${topicTitle} takeaway`);
+  }
+
+  return {
+    summary: body.slice(0, 680),
+    outputs: outputs.slice(0, 4),
+  };
+}
+
 function buildOfflineSemanticPlan(
+  caseDef: CaseDefinition,
   session: CaseSessionState,
   digests: CardDigest[],
   linksReadCount: number,
@@ -836,9 +1018,14 @@ function buildOfflineSemanticPlan(
     });
   }
 
-  // 5B. Propose Archive consolidations when allowed (collapsing cohesive clusters into Archive folders)
+  // 5B. Propose TOPICAL SUMMARIZATION Archives when allowed
+  // Archives bundle domain-specific notes + sources together with a genuine summary.
+  // Generic workflow sections ("Personal Synthesis", "Active Recall & Drills", etc.) are NEVER archived.
   const archives: AiOrganizeArchivePlan[] = [];
-  const promptAsksArchive = /\barchiv/i.test(instruction || "");
+  const promptAsksArchive = /\b(archiv|summariz|distill|consolidat)/i.test(
+    instruction || ""
+  );
+  const promptAsksClone = /\bclone\b/i.test(instruction || "");
   const minCardsForAutoArchive =
     mode === "archive-distill" || promptAsksArchive ? 3 : 8;
   const shouldProposeArchives =
@@ -851,91 +1038,241 @@ function buildOfflineSemanticPlan(
     const usedForArchive = new Set<string>();
     const minClusterSize = mode === "archive-distill" ? 2 : 3;
 
-    // Candidate 1: Existing named sections whose members include personal notes or dense subtopics
+    // Build undirected adjacency from kept + created edges for topical affinity
+    const edgeNeighbors = new Map<string, Set<string>>();
+    for (const d of digests) edgeNeighbors.set(d.id, new Set());
+    for (const e of allActiveEdges) {
+      edgeNeighbors.get(e.source)?.add(e.target);
+      edgeNeighbors.get(e.target)?.add(e.source);
+    }
+
+    const topicAffinity = (a: CardDigest, b: CardDigest) => {
+      const ov = pairScore(a.id, b.id);
+      const linkedBoost = edgeNeighbors.get(a.id)?.has(b.id) ? 0.2 : 0;
+      const sharedUrl =
+        a.urls.length > 0 && b.urls.some((u) => a.urls.includes(u)) ? 0.25 : 0;
+      // Bonus for pairing a source with a note on the same topic
+      const crossKindBoost =
+        ((a.kind === "note" && (b.kind === "browser" || b.kind === "stacked-web")) ||
+          (b.kind === "note" && (a.kind === "browser" || a.kind === "stacked-web"))) &&
+        ov.score >= 0.04
+          ? 0.08
+          : 0;
+      return {
+        score: ov.score + linkedBoost + sharedUrl + crossKindBoost,
+        rawScore: ov.score,
+        sharedTerms: ov.sharedTerms,
+      };
+    };
+
+    // Identify shared hub sources/cards connected across many different cards
+    const hubIds = new Set<string>();
+    for (const d of digests) {
+      if (d.kind === "browser" || d.kind === "stacked-web") {
+        const deg = edgeNeighbors.get(d.id)?.size || 0;
+        const strongPeers = digests.filter(
+          (other) => other.id !== d.id && pairScore(d.id, other.id).score >= 0.08
+        ).length;
+        if (deg >= 3 || strongPeers >= Math.max(4, Math.ceil(digests.length * 0.45))) {
+          hubIds.add(d.id);
+        }
+      }
+    }
+
+    // Candidate 1: User-created DOMAIN-NAMED sections (explicitly skip generic stage names!)
     for (const grp of session.groups || []) {
+      if (isGenericStageTitle(grp.title)) continue;
       const grpMembers = digests.filter(
         (d) =>
           session.cardLayouts[d.id]?.groupId === grp.id &&
           !usedForArchive.has(d.id)
       );
       if (grpMembers.length < minClusterSize) continue;
-      // Leave at least 1 card outside archives so the top-level canvas stays meaningful
       if (usedForArchive.size + grpMembers.length >= digests.length) continue;
 
-      const memberIds = grpMembers.map((m) => m.id);
-      memberIds.forEach((id) => usedForArchive.add(id));
+      const movedMembers = grpMembers.filter((m) => !hubIds.has(m.id));
+      const symlinkedMembers = grpMembers.filter((m) => hubIds.has(m.id));
+      if (movedMembers.length === 0) continue;
 
-      const noteTitles = grpMembers
-        .filter((m) => m.kind === "note")
-        .map((m) => m.title);
-      const outputs = grpMembers
-        .slice(0, 3)
-        .map((m) => m.title.slice(0, 44));
+      movedMembers.forEach((m) => usedForArchive.add(m.id));
+
+      // Also detect any external source strongly linked to this topic to symlink inside
+      for (const src of digests) {
+        if (
+          (src.kind === "browser" || src.kind === "stacked-web") &&
+          !grpMembers.some((m) => m.id === src.id) &&
+          !symlinkedMembers.some((m) => m.id === src.id)
+        ) {
+          const hits = movedMembers.filter(
+            (m) => topicAffinity(m, src).score >= 0.14
+          ).length;
+          if (hits >= 1 && symlinkedMembers.length < 2) {
+            symlinkedMembers.push(src);
+          }
+        }
+      }
+
+      const clonedSources =
+        promptAsksClone
+          ? symlinkedMembers.filter(
+              (c) => c.kind === "browser" || c.kind === "stacked-web"
+            )
+          : [];
+      const finalSymlinks = promptAsksClone
+        ? symlinkedMembers.filter((c) => !clonedSources.includes(c))
+        : symlinkedMembers;
+
+      const { summary, outputs } = synthesizeTopicalArchive(
+        grp.title,
+        movedMembers,
+        finalSymlinks,
+        clonedSources,
+        session
+      );
 
       archives.push({
         title: grp.title,
-        summary: `Consolidated ${grpMembers.length} related items from "${grp.title}"${
-          noteTitles.length > 0
-            ? `, synthesizing notes: ${noteTitles.slice(0, 3).join(", ")}`
+        summary,
+        outputs,
+        memberIds: movedMembers.map((m) => m.id),
+        symlinkMemberIds:
+          finalSymlinks.length > 0 ? finalSymlinks.map((s) => s.id) : undefined,
+        cloneSourceIds:
+          clonedSources.length > 0 ? clonedSources.map((s) => s.id) : undefined,
+        reason: `Bundles ${movedMembers.length} "${grp.title}" cards${
+          finalSymlinks.length
+            ? ` + ${finalSymlinks.length} symlinked reference${finalSymlinks.length === 1 ? "" : "s"}`
             : ""
-        }.`,
-        outputs: outputs.length > 0 ? outputs : ["Key synthesis"],
-        memberIds,
-        reason: `Section "${grp.title}" forms a cohesive cluster of ${grpMembers.length} related cards that can be cleanly archived into a folder`,
+        } into a topical summary archive`,
       });
     }
 
-    // Candidate 2: In Archive & Distill mode (or when no existing sections qualified), find semantic topic clusters
-    if (archives.length === 0) {
-      const remaining = digests.filter((d) => !usedForArchive.has(d.id));
-      // Build connected pairs above semantic similarity threshold
-      const threshold = mode === "archive-distill" ? 0.05 : 0.12;
-      const visitedArch = new Set<string>();
+    // Candidate 2: Cross-type topical clustering (pairs related notes + sources by domain topic)
+    const maxArchives = digests.length >= 16 ? 4 : digests.length >= 9 ? 3 : 2;
+    const minAffinity = mode === "archive-distill" ? 0.06 : 0.14;
 
-      for (const seed of remaining) {
-        if (visitedArch.has(seed.id)) continue;
-        const scoredPeers = remaining
-          .filter((other) => other.id !== seed.id && !visitedArch.has(other.id))
-          .map((other) => ({
-            other,
-            ...pairScore(seed.id, other.id),
-          }))
-          .filter((p) => p.score >= threshold)
-          .sort((a, b) => b.score - a.score);
+    // Prefer seeding from notes first (since archives summarize research topics the user wrote notes about)
+    const seedOrder = [...digests].sort((a, b) => {
+      const aNote = a.kind === "note" ? 0 : 1;
+      const bNote = b.kind === "note" ? 0 : 1;
+      return aNote - bNote;
+    });
 
-        const cluster = [seed, ...scoredPeers.slice(0, 3).map((p) => p.other)];
-        if (
-          cluster.length >= minClusterSize &&
-          usedForArchive.size + cluster.length < digests.length
-        ) {
-          cluster.forEach((c) => {
-            visitedArch.add(c.id);
-            usedForArchive.add(c.id);
-          });
-          const sharedTopics = Array.from(
-            new Set(scoredPeers.flatMap((p) => p.sharedTerms))
-          ).slice(0, 3);
-          const topicLabel =
-            sharedTopics.length > 0
-              ? sharedTopics
-                  .slice(0, 2)
-                  .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-                  .join(" & ")
-              : seed.title.slice(0, 32);
+    for (const seed of seedOrder) {
+      if (archives.length >= maxArchives) break;
+      if (usedForArchive.has(seed.id) || hubIds.has(seed.id)) continue;
 
-          archives.push({
-            title: `${topicLabel} Archive`,
-            summary: `Distilled ${cluster.length} related items (${cluster
-              .map((c) => c.title)
-              .slice(0, 3)
-              .join(", ")}) sharing concepts: ${sharedTopics.join(", ") || "common theme"}.`,
-            outputs: cluster.slice(0, 3).map((c) => c.title.slice(0, 44)),
-            memberIds: cluster.map((c) => c.id),
-            reason: `Strong conceptual overlap (${sharedTopics.slice(0, 2).join(", ") || "shared theme"}) across ${cluster.length} cards`,
-          });
-          if (archives.length >= 2) break;
+      const peers = digests
+        .filter((other) => other.id !== seed.id && !usedForArchive.has(other.id))
+        .map((other) => ({
+          other,
+          ...topicAffinity(seed, other),
+        }))
+        .filter((p) => p.score >= minAffinity)
+        .sort((a, b) => b.score - a.score);
+
+      if (peers.length === 0) continue;
+
+      const exclusivePeers: CardDigest[] = [];
+      const sharedRefPeers: CardDigest[] = [];
+
+      for (const p of peers) {
+        if (exclusivePeers.length + sharedRefPeers.length >= 5) break;
+        const cand = p.other;
+        // If this card is a hub source OR has strong links to cards outside this topic, symlink it instead of moving it!
+        const outsideLinks = Array.from(edgeNeighbors.get(cand.id) || []).filter(
+          (nid) =>
+            nid !== seed.id &&
+            !peers.slice(0, 4).some((x) => x.other.id === nid) &&
+            !usedForArchive.has(nid)
+        ).length;
+
+        if (hubIds.has(cand.id) || (outsideLinks >= 2 && (cand.kind === "browser" || cand.kind === "stacked-web"))) {
+          if (sharedRefPeers.length < 2) sharedRefPeers.push(cand);
+        } else {
+          exclusivePeers.push(cand);
         }
       }
+
+      const movedCluster = [seed, ...exclusivePeers];
+      const totalClusterCount = movedCluster.length + sharedRefPeers.length;
+      if (totalClusterCount < minClusterSize) continue;
+      // Keep at least 1 card on the main top-level canvas
+      if (usedForArchive.size + movedCluster.length >= digests.length) {
+        if (movedCluster.length > 2) {
+          movedCluster.pop();
+        } else {
+          continue;
+        }
+      }
+
+      // Also check if any already-archived or remaining source strongly matches this topic -> symlink it
+      if (sharedRefPeers.length === 0) {
+        const extraSource = digests
+          .filter(
+            (d) =>
+              (d.kind === "browser" || d.kind === "stacked-web") &&
+              !movedCluster.some((m) => m.id === d.id) &&
+              hubIds.has(d.id)
+          )
+          .map((d) => ({
+            d,
+            score: Math.max(...movedCluster.map((m) => topicAffinity(m, d).score)),
+          }))
+          .filter((x) => x.score >= 0.08)
+          .sort((a, b) => b.score - a.score)[0];
+        if (extraSource) sharedRefPeers.push(extraSource.d);
+      }
+
+      movedCluster.forEach((c) => usedForArchive.add(c.id));
+
+      const topicTitle = deriveTopicTitle(
+        [...movedCluster, ...sharedRefPeers],
+        docFreq,
+        digests.length,
+        caseDef.title
+      );
+
+      const clonedSources = promptAsksClone
+        ? sharedRefPeers.filter(
+            (c) => c.kind === "browser" || c.kind === "stacked-web"
+          )
+        : [];
+      const finalSymlinks = promptAsksClone
+        ? sharedRefPeers.filter((c) => !clonedSources.includes(c))
+        : sharedRefPeers;
+
+      const { summary, outputs } = synthesizeTopicalArchive(
+        topicTitle,
+        movedCluster,
+        finalSymlinks,
+        clonedSources,
+        session
+      );
+
+      const sharedTerms = Array.from(
+        new Set(peers.slice(0, 4).flatMap((p) => p.sharedTerms))
+      ).slice(0, 3);
+
+      archives.push({
+        title: topicTitle,
+        summary,
+        outputs,
+        memberIds: movedCluster.map((c) => c.id),
+        symlinkMemberIds:
+          finalSymlinks.length > 0 ? finalSymlinks.map((s) => s.id) : undefined,
+        cloneSourceIds:
+          clonedSources.length > 0 ? clonedSources.map((s) => s.id) : undefined,
+        reason: `Topical synthesis on ${topicTitle}${
+          sharedTerms.length > 0 ? ` (${sharedTerms.join(", ")})` : ""
+        } — ${movedCluster.length} card${movedCluster.length === 1 ? "" : "s"}${
+          finalSymlinks.length > 0
+            ? ` + ${finalSymlinks.length} symlinked`
+            : ""
+        }${
+          clonedSources.length > 0 ? ` + ${clonedSources.length} cloned source` : ""
+        }`,
+      });
     }
   }
 
@@ -1100,7 +1437,16 @@ Granted capabilities:
 - Move/retarget/reverse/re-side/relabel arrows: ${capabilities.allowMoveEdges ? "ALLOWED" : "DISABLED (return empty moveEdges)"}
 - Add missing high-value semantic arrows: ${capabilities.allowCreateEdges ? "ALLOWED" : "DISABLED (return empty createEdges)"}
 - Regroup cards into clean pastel sections: ${capabilities.allowRegroup ? "ALLOWED" : "DISABLED (return empty groups)"}
-- Archive cohesive clusters of 2+ related cards (notes + sources about the same subtopic) into collapsible Archive folder nodes with synthesized summary & output ports: ${capabilities.allowArchive ? "ALLOWED" : "DISABLED (return empty archives)"}
+- Archive topical clusters into Summarization Archives (bundling all notes + sources about a SPECIFIC DOMAIN SUBTOPIC like "Bipolarity & Sleep" or "Genetics & Heritability", with a real 2-4 sentence synthesis summary and takeaway outputs): ${capabilities.allowArchive ? "ALLOWED" : "DISABLED (return empty archives)"}
+
+CRITICAL ARCHIVE RULES (when archives are allowed):
+1. An Archive is a TOPICAL SUMMARIZATION container — NEVER a generic card-type or workflow bucket!
+2. STRICTLY FORBIDDEN archive names: "Personal Synthesis", "Active Recall & Drills", "Primary Sources", "Questions & Concept Links", "Notes", "Sources", "Flashcards", "Unlinked". Always name archives after the concrete research topic they summarize (e.g., "Bipolarity & Sleep", "Kindling & Fronto-Limbic Model").
+3. Bundle mixed card types (the notes AND the sources used for that specific topic) together inside the archive.
+4. Write a genuine, substantive 2-4 sentence "summary" capturing the actual knowledge synthesized by those notes and sources (NOT boilerplate like "Consolidated 5 items").
+5. Use "symlinkMemberIds" for shared sources or cross-cutting notes that belong in this archive as a live reference while STAYING in their original location on the canvas (a card CAN appear in symlinkMemberIds of multiple archives!).
+6. Use "cloneSourceIds" ONLY for source IDs that should be independently cloned into the archive for separate annotation.
+7. Never put the same cardId in "memberIds" of more than one archive, and always keep at least 1 card outside archives on the main canvas.
 
 Rules:
 - ONLY reference exact card IDs and edgeIds from the provided board JSON.
@@ -1108,7 +1454,6 @@ Rules:
 - Valid handle sides: "left", "right", "top", "bottom", or a goal's exact "item-right-<id>" handle.
 - Valid section colors: "white", "sage", "lavender", "sky", "yellow", "rose".
 - Every card ID should appear once in "columns" (ordered left-to-right).
-- In "archives", never put the same cardId in more than one archive, and each archive must contain at least 2 cardIds.
 
 Respond ONLY with valid JSON matching this exact schema:
 {
@@ -1118,7 +1463,7 @@ Respond ONLY with valid JSON matching this exact schema:
   "moveEdges": [{ "edgeId": "<existing edgeId>", "source": "<optional new sourceId>", "target": "<optional new targetId>", "sourceHandle": "<optional handle>", "targetHandle": "<optional handle>", "kind": "<optional kind>", "label": "<optional new label>", "reason": "<short reason>" }],
   "createEdges": [{ "source": "<cardId>", "target": "<cardId>", "sourceHandle": "right", "targetHandle": "left", "kind": "SUPPORTS", "label": "<2-4 word verb>", "reason": "<short reason>" }],
   "groups": [{ "title": "<section name>", "color": "sky", "memberIds": ["<cardId>"] }],
-  "archives": [{ "title": "<archive folder name>", "summary": "<1-2 sentence synthesis of archived cards>", "outputs": ["<key takeaway 1>", "<key takeaway 2>"], "memberIds": ["<cardId1>", "<cardId2>"], "reason": "<why these cards belong archived together>" }],
+  "archives": [{ "title": "<concrete domain subtopic name>", "summary": "<2-4 sentence substantive synthesis of what these notes & sources establish>", "outputs": ["<key takeaway 1>", "<key takeaway 2>"], "memberIds": ["<cardId1>", "<cardId2>"], "symlinkMemberIds": ["<optional shared source/note cardId>"], "cloneSourceIds": ["<optional source cardId to clone>"], "reason": "<short topical rationale>" }],
   "columns": [["<leftmost cardId>"], ["<middle cardId>"], ["<rightmost cardId>"]]
 }`;
 
@@ -1223,24 +1568,63 @@ Return ONLY the JSON organization plan.`;
           : [];
 
         const seenArchiveCardIds = new Set<string>();
+        const sourceCardIds = new Set(session.sources.map((s) => s.id));
+        const digestById = new Map(digests.map((d) => [d.id, d]));
+        const docFreq = new Map<string, number>();
+        for (const d of digests) {
+          for (const term of d.tokens) {
+            docFreq.set(term, (docFreq.get(term) || 0) + 1);
+          }
+        }
         const cleanArchives: AiOrganizeArchivePlan[] = capabilities.allowArchive
           ? (parsed.archives || [])
-              .map((a) => {
+              .map((a): AiOrganizeArchivePlan | null => {
                 const members = (a?.memberIds || []).filter(
                   (id) => validCardIds.has(id) && !seenArchiveCardIds.has(id)
                 );
-                if (members.length < 2) return null;
+                const memberSet = new Set(members);
+                const symlinks = Array.isArray(a?.symlinkMemberIds)
+                  ? a.symlinkMemberIds.filter(
+                      (id) => validCardIds.has(id) && !memberSet.has(id)
+                    )
+                  : [];
+                const clones = Array.isArray(a?.cloneSourceIds)
+                  ? a.cloneSourceIds.filter(
+                      (id) =>
+                        sourceCardIds.has(id) &&
+                        !memberSet.has(id) &&
+                        !symlinks.includes(id)
+                    )
+                  : [];
+                if (members.length === 0 || members.length + symlinks.length + clones.length < 2) {
+                  return null;
+                }
                 members.forEach((id) => seenArchiveCardIds.add(id));
+                const rawTitle = (a.title || "").trim();
+                const allMemberDigests = [...members, ...symlinks, ...clones]
+                  .map((id) => digestById.get(id))
+                  .filter((d): d is CardDigest => Boolean(d));
+                const safeTitle =
+                  rawTitle && !isGenericStageTitle(rawTitle)
+                    ? rawTitle.slice(0, 56)
+                    : deriveTopicTitle(
+                        allMemberDigests,
+                        docFreq,
+                        digests.length,
+                        caseDef.title
+                      );
                 return {
-                  title: (a.title || "Archived Cluster").slice(0, 56),
-                  summary: (a.summary || "").slice(0, 420),
+                  title: safeTitle,
+                  summary: (a.summary || "").slice(0, 900),
                   outputs: Array.isArray(a.outputs)
                     ? a.outputs
                         .filter((o): o is string => typeof o === "string" && o.trim().length > 0)
                         .slice(0, 5)
                     : ["Key synthesis"],
                   memberIds: members,
-                  reason: (a.reason || "Related cluster consolidated into archive").slice(0, 200),
+                  symlinkMemberIds: symlinks.length > 0 ? symlinks : undefined,
+                  cloneSourceIds: clones.length > 0 ? clones : undefined,
+                  reason: (a.reason || `Topical synthesis archive for ${safeTitle}`).slice(0, 220),
                 };
               })
               .filter((x): x is AiOrganizeArchivePlan => Boolean(x))
@@ -1288,6 +1672,7 @@ Return ONLY the JSON organization plan.`;
   // 3. Offline / Browser Fallback: Genuine Semantic Board Analyzer
   onProgress?.("Analyzing board concepts, links, and arrows...");
   return buildOfflineSemanticPlan(
+    caseDef,
     session,
     digests,
     linksReadCount,
