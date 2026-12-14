@@ -152,6 +152,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   searchKeepOpenAfterAdd: false,
 
   hotkeys: { ...DEFAULT_HOTKEYS },
+  commandHotkeys: {},
 };
 
 type WorkspaceBackup = Pick<
@@ -552,6 +553,7 @@ interface InvestigationStore {
   shortcutsOpen: boolean;
   connectFromCardId: string | null;
   commandOpen: boolean;
+  quickSwitcherOpen: boolean;
   settingsOpen: boolean;
   aiOrganizeOpen: boolean;
   cliSettingsOpen: boolean;
@@ -611,6 +613,7 @@ interface InvestigationStore {
   setShortcutsOpen: (open: boolean) => void;
   setConnectFromCardId: (id: string | null) => void;
   setCommandOpen: (open: boolean) => void;
+  setQuickSwitcherOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   setAiOrganizeOpen: (open: boolean) => void;
   setCliSettingsOpen: (open: boolean) => void;
@@ -622,6 +625,7 @@ interface InvestigationStore {
   updateAppSettings: (patch: Partial<AppSettings>) => void;
   resetAppSettings: () => void;
   updateHotkey: (action: HotkeyActionId, key: string) => void;
+  updateCommandHotkey: (actionId: string, combo: string) => void;
   resetHotkeys: () => void;
   clearHistory: () => void;
   importWorkspaceJson: (raw: string) => boolean;
@@ -756,6 +760,7 @@ interface InvestigationStore {
         | "zoom"
         | "userNote"
         | "extractedText"
+        | "viewSettings"
       >
     >
   ) => void;
@@ -1065,6 +1070,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
         shortcutsOpen: false,
         connectFromCardId: null,
         commandOpen: false,
+        quickSwitcherOpen: false,
         settingsOpen: false,
         aiOrganizeOpen: false,
         cliSettingsOpen: false,
@@ -1718,6 +1724,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
         setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
         setConnectFromCardId: (connectFromCardId) => set({ connectFromCardId }),
         setCommandOpen: (commandOpen) => set({ commandOpen }),
+        setQuickSwitcherOpen: (quickSwitcherOpen) => set({ quickSwitcherOpen }),
         setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
         setAiOrganizeOpen: (aiOrganizeOpen) => set({ aiOrganizeOpen }),
         setCliSettingsOpen: (cliSettingsOpen) => set({ cliSettingsOpen }),
@@ -1731,6 +1738,10 @@ export const useInvestigationStore = create<InvestigationStore>()(
             ...prev,
             ...patch,
             hotkeys: { ...prev.hotkeys, ...(patch.hotkeys || {}) },
+            commandHotkeys: {
+              ...(prev.commandHotkeys || {}),
+              ...(patch.commandHotkeys || {}),
+            },
           };
           set({
             appSettings: next,
@@ -1745,13 +1756,14 @@ export const useInvestigationStore = create<InvestigationStore>()(
             appSettings: {
               ...DEFAULT_APP_SETTINGS,
               hotkeys: { ...DEFAULT_HOTKEYS },
+              commandHotkeys: {},
             },
             canvasCursorMode: DEFAULT_APP_SETTINGS.defaultCursorMode,
           });
           triggerVaultSync();
         },
         updateHotkey: (action, key) => {
-          const clean = key.trim().toLowerCase().slice(0, 1);
+          const clean = key.trim().toLowerCase();
           if (!clean) return;
           set((s) => ({
             appSettings: {
@@ -1760,16 +1772,52 @@ export const useInvestigationStore = create<InvestigationStore>()(
                 ...s.appSettings.hotkeys,
                 [action]: clean,
               },
+              commandHotkeys: {
+                ...(s.appSettings.commandHotkeys || {}),
+                [action]: clean,
+              },
             },
           }));
+          triggerVaultSync();
         },
-        resetHotkeys: () =>
+        updateCommandHotkey: (actionId, combo) => {
+          const clean = combo.trim().toLowerCase();
+          set((s) => {
+            const nextCommandHotkeys = {
+              ...(s.appSettings.commandHotkeys || {}),
+              [actionId]: clean,
+            };
+            const isLegacy = Object.prototype.hasOwnProperty.call(
+              DEFAULT_HOTKEYS,
+              actionId
+            );
+            return {
+              appSettings: {
+                ...s.appSettings,
+                commandHotkeys: nextCommandHotkeys,
+                ...(isLegacy
+                  ? {
+                      hotkeys: {
+                        ...s.appSettings.hotkeys,
+                        [actionId as HotkeyActionId]: clean,
+                      },
+                    }
+                  : {}),
+              },
+            };
+          });
+          triggerVaultSync();
+        },
+        resetHotkeys: () => {
           set((s) => ({
             appSettings: {
               ...s.appSettings,
               hotkeys: { ...DEFAULT_HOTKEYS },
+              commandHotkeys: {},
             },
-          })),
+          }));
+          triggerVaultSync();
+        },
         clearHistory: () => set({ historyPast: [], historyFuture: [] }),
         importWorkspaceJson: (raw) => {
           try {

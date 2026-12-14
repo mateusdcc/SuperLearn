@@ -275,10 +275,10 @@ export function cropCanvasRegionToPngBlob(
  */
 export async function extractEmbeddedImagesFromPdfPage(
   page: pdfjsLib.PDFPageProxy
-): Promise<Blob[]> {
+): Promise<{ blob: Blob; width: number; height: number }[]> {
   const opList = await page.getOperatorList();
   const seenNames = new Set<string>();
-  const blobs: Blob[] = [];
+  const results: { blob: Blob; width: number; height: number }[] = [];
 
   for (let i = 0; i < opList.fnArray.length; i++) {
     const fn = opList.fnArray[i];
@@ -363,9 +363,167 @@ export async function extractEmbeddedImagesFromPdfPage(
     const blob = await new Promise<Blob | null>((resolve) =>
       canvas.toBlob((b) => resolve(b), "image/png", 0.95)
     );
-    if (blob) blobs.push(blob);
-    if (blobs.length >= 8) break;
+    if (blob) {
+      results.push({ blob, width: canvas.width, height: canvas.height });
+    }
+    if (results.length >= 8) break;
   }
 
-  return blobs;
+  return results;
+}
+
+const pdfPageTextCache = new Map<string, string[]>();
+
+/**
+ * Extracts and caches normalized plain text for EVERY page of a PDF document.
+ * Subsequent queries across multi-hundred-page books run instantaneously from cache.
+ */
+export async function extractAllPdfPageTexts(src: string): Promise<string[]> {
+  if (!src) return [];
+  const cached = pdfPageTextCache.get(src);
+  if (cached) return cached;
+
+  const { doc, destroy } = await openPdfDocument(src);
+  try {
+    const pages: string[] = [];
+    for (let p = 1; p <= doc.numPages; p++) {
+      try {
+        const page = await doc.getPage(p);
+        const tc = await page.getTextContent();
+        const text = tc.items
+          .map((it) => ("str" in it ? it.str : ""))
+          .join(" ")
+          .replace(/\s+/g, " ")
+          .trim();
+        pages.push(text);
+      } catch {
+        pages.push("");
+      }
+    }
+    pdfPageTextCache.set(src, pages);
+    return pages;
+  } finally {
+    await destroy();
+  }
+}
+
+export interface PdfSearchMatch {
+  id: string;
+  pdfId: string;
+  pdfTitle: string;
+  fileName: string;
+  page: number;
+  excerpt: string;
+  isHighlight?: boolean;
+}
+
+function extractContextSnippet(text: string, matchStart: number, queryLen: number): string {
+  // Try to expand to natural sentence boundaries around the match
+  const beforeStart = Math.max(0, matchStart - 110);
+  const afterEnd = Math.min(text.length, matchStart + queryLen + 130);
+  let slice = text.slice(beforeStart, afterEnd).trim();
+  if (beforeStart > 0) {
+    const firstSpace = slice.indexOf(" ");
+    if (firstSpace > 0 && firstSpace < 24) slice = slice.slice(firstSpace + 1);
+    slice = `…${slice}`;
+  }
+  if (afterEnd < text.length) {
+    const lastSpace = slice.lastIndexOf(" ");
+    if (lastSpace > slice.length - 24 && lastSpace > 20) {
+      slice = slice.slice(0, lastSpace);
+    }
+    slice = `${slice}…`;
+  }
+  return slice;
+}
+
+/**
+ * Search across all pages (and highlights) of the selected PDF nodes on the canvas.
+ */
+export async function searchAcrossCanvasPdfs(
+  pdfs: Array<{
+    id: string;
+    title: string;
+    fileName: string;
+    src: string;
+    extractedText?: string;
+    highlights?: Array<{ id: string; page: number; text: string }>;
+  }>,
+  selectedPdfIds: Set<string>,
+  rawQuery: string,
+  maxResults = 40
+): Promise<PdfSearchMatch[]> {
+  const query = rawQuery.trim();
+  if (query.length < 2) return [];
+  const qLower = query.toLowerCase();
+
+  const activePdfs = pdfs.filter((p) => p.src && selectedPdfIds.has(p.id));
+  const matches: PdfSearchMatch[] = [];
+
+  for (const pdf of activePdfs) {
+    if (matches.length >= maxResults) break;
+
+    // 1. Check saved highlights first (high-signal passages)
+    const seenKeys = new Set<string>();
+    for (const hl of pdf.highlights || []) {
+      if (hl.text.toLowerCase().includes(qLower)) {
+        const key = `${hl.page}:${hl.text.slice(0, 48).toLowerCase()}`;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          matches.push({
+            id: `pdfhl-${pdf.id}-${hl.id}`,
+            pdfId: pdf.id,
+            pdfTitle: pdf.title || pdf.fileName || "PDF",
+            fileName: pdf.fileName,
+            page: hl.page,
+            excerpt: hl.text,
+            isHighlight: true,
+          });
+        }
+      }
+    }
+
+    // 2. Search across every page of the PDF document
+    let pageTexts: string[] = [];
+    try {
+      pageTexts = await extractAllPdfPageTexts(pdf.src);
+    } catch {
+      if (pdf.extractedText) {
+        pageTexts = [pdf.extractedText];
+      }
+    }
+
+    for (let idx = 0; idx < pageTexts.length; idx++) {
+      if (matches.length >= maxResults) break;
+      const pageNum = idx + 1;
+      const text = pageTexts[idx];
+      if (!text) continue;
+
+      const lower = text.toLowerCase();
+      let searchFrom = 0;
+      let pageMatchCount = 0;
+      while (searchFrom < lower.length && pageMatchCount < 3 && matches.length < maxResults) {
+        const pos = lower.indexOf(qLower, searchFrom);
+        if (pos === -1) break;
+        const excerpt = extractContextSnippet(text, pos, qLower.length);
+        const dedupKey = `${pageNum}:${excerpt.slice(0, 48).toLowerCase()}`;
+        if (!seenKeys.has(dedupKey)) {
+          seenKeys.add(dedupKey);
+          matches.push({
+            id: `pdfm-${pdf.id}-p${pageNum}-${pos}`,
+            pdfId: pdf.id,
+            pdfTitle: pdf.title || pdf.fileName || "PDF",
+            fileName: pdf.fileName,
+            page: pageNum,
+            excerpt,
+          });
+          pageMatchCount++;
+        }
+        // Jump ahead past this snippet so we don't produce overlapping duplicates
+        searchFrom = pos + Math.max(qLower.length, 90);
+      }
+    }
+  }
+
+  return matches;
 }

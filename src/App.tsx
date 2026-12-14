@@ -1,6 +1,7 @@
 import React, { Component, useCallback, useEffect } from "react";
 import {
   Command,
+  Compass,
   FolderKanban,
   HardDrive,
   MoreHorizontal,
@@ -33,6 +34,7 @@ import { SpatialResearchCanvas } from "@/components/spatial/SpatialResearchCanva
 import { FlashcardsView } from "@/components/flashcards/FlashcardsView";
 import { WebLinkHoverPreview } from "@/components/spatial/WebLinkHoverPreview";
 import { CommandPalette } from "@/components/command/CommandPalette";
+import { QuickSwitcherModal } from "@/components/command/QuickSwitcherModal";
 import { SettingsDialog } from "@/components/settings/SettingsDialog";
 import { CliEngineDialog } from "@/components/settings/CliEngineDialog";
 import { CaseHubModal } from "@/components/cases/CaseHubModal";
@@ -122,6 +124,9 @@ export function App() {
   const setCliProviders = useInvestigationStore((s) => s.setCliProviders);
   const setSelectedItem = useInvestigationStore((s) => s.setSelectedItem);
   const setCommandOpen = useInvestigationStore((s) => s.setCommandOpen);
+  const setQuickSwitcherOpen = useInvestigationStore(
+    (s) => s.setQuickSwitcherOpen
+  );
   const setSettingsOpen = useInvestigationStore((s) => s.setSettingsOpen);
   const setCliSettingsOpen = useInvestigationStore((s) => s.setCliSettingsOpen);
   const setVaultManagerOpen = useInvestigationStore(
@@ -271,6 +276,9 @@ export function App() {
           break;
         case "command-palette":
           store.setCommandOpen(!store.commandOpen);
+          break;
+        case "quick-switcher":
+          store.setQuickSwitcherOpen(!store.quickSwitcherOpen);
           break;
         case "fit-canvas":
           navigateWorkspace({ mode: "canvas" }, () => {
@@ -561,6 +569,15 @@ export function App() {
                       ⌘K
                     </span>
                   </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setQuickSwitcherOpen(true)}>
+                    <span className="flex items-center gap-2">
+                      <Compass className="h-3.5 w-3.5 text-indigo-600" />
+                      Universal Quick Switcher
+                    </span>
+                    <span className="font-mono text-[10px] text-zinc-400">
+                      ⌘O
+                    </span>
+                  </DropdownMenuItem>
                   <DropdownMenuItem
                     onSelect={() => setVaultManagerOpen(true, "home")}
                   >
@@ -701,6 +718,7 @@ export function App() {
           </MobileDrawer>
 
           <CommandPalette />
+          <QuickSwitcherModal />
           <SettingsDialog />
           <CliEngineDialog />
           <CaseHubModal />

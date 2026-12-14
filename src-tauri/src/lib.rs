@@ -222,6 +222,9 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry
     let cmd_palette = MenuItemBuilder::with_id("command-palette", "Command Palette…")
         .accelerator("CmdOrCtrl+K")
         .build(app)?;
+    let quick_switcher = MenuItemBuilder::with_id("quick-switcher", "Universal Quick Switcher…")
+        .accelerator("CmdOrCtrl+O")
+        .build(app)?;
     let fit_canvas = MenuItemBuilder::with_id("fit-canvas", "Fit Canvas to Screen").build(app)?;
 
     let view_submenu = SubmenuBuilder::new(app, "View")
@@ -230,6 +233,7 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry
         .separator()
         .item(&toggle_sidebar)
         .item(&toggle_inspector)
+        .item(&quick_switcher)
         .item(&cmd_palette)
         .separator()
         .item(&fit_canvas)

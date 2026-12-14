@@ -2,6 +2,7 @@ export type WorkspaceMode = "canvas" | "flashcards";
 export type OmnibarSearchTab =
   | "wikipedia"
   | "sentences"
+  | "pdfs"
   | "arxiv"
   | "web"
   | "all";
@@ -85,6 +86,8 @@ export interface AppSettings {
 
   // Customizable single-key canvas hotkeys
   hotkeys: Record<HotkeyActionId, string>;
+  // Customizable keybinds (single-key or modifier combos like "mod+o", "alt+p") for any Command Palette action
+  commandHotkeys?: Record<string, string>;
 }
 
 export type CardColor =
@@ -219,6 +222,22 @@ export interface PdfHighlight {
   createdAt: string;
 }
 
+export type PdfScrollMode = "paginated" | "continuous" | "two-page";
+export type PdfFitMode = "fit-width" | "fit-page" | "manual";
+export type PdfReadingTint = "paper" | "sepia" | "night";
+export type PdfPageGap = "compact" | "normal" | "spacious";
+
+export interface PdfViewSettings {
+  scrollMode: PdfScrollMode;
+  fitMode: PdfFitMode;
+  pageGap: PdfPageGap;
+  readingTint: PdfReadingTint;
+  showHighlights: boolean;
+  showPageNumbers: boolean;
+  rememberScrollPosition: boolean;
+  lastScrollRatio?: number;
+}
+
 export interface PdfNodeModel {
   id: string;
   title: string;
@@ -232,6 +251,8 @@ export interface PdfNodeModel {
   userNote?: string;
   /** Sampled text from initial pages for search & AI context */
   extractedText?: string;
+  /** Per-PDF reading & pagination metadata settings */
+  viewSettings?: PdfViewSettings;
   createdAt: string;
 }
 

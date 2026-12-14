@@ -2854,6 +2854,7 @@ export interface PdfNodeData extends Record<string, unknown> {
         | "currentPage"
         | "zoom"
         | "extractedText"
+        | "viewSettings"
       >
     >
   ) => void;

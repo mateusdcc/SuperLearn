@@ -2255,8 +2255,18 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     const onFitEvent = () => {
       void rf.fitView(FIT_BOARD_OPTIONS);
     };
+    const onNewNoteEvent = () => spawnNoteAtCenter();
+    const onNewPdfEvent = () => spawnPdfAtCenter();
     const onNewGoalEvent = () => spawnGoalAtCenter();
     const onNewFlashcardEvent = () => spawnFlashcardAtCenter();
+    const onFocusNodeEvent = (e: Event) => {
+      const detail = (e as CustomEvent<{ nodeId?: string }>).detail;
+      const nodeId = detail?.nodeId;
+      if (!nodeId) return;
+      setSelectedCanvasIds([nodeId]);
+      setTimeout(() => focusNodeInViewport(nodeId), 60);
+      setTimeout(() => focusNodeInViewport(nodeId), 220);
+    };
     const onPaste = (e: ClipboardEvent) => {
       if (isTypingTarget(e.target)) return;
       const files = extractImageFilesFromDataTransfer(e.clipboardData);
@@ -2267,18 +2277,34 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     window.addEventListener("superlearn:add-image", onAddImageEvent);
     window.addEventListener("superlearn:add-pdf", onAddPdfEvent);
     window.addEventListener("superlearn:fit-canvas", onFitEvent);
+    window.addEventListener("superlearn:new-note", onNewNoteEvent);
+    window.addEventListener("superlearn:new-pdf", onNewPdfEvent);
     window.addEventListener("superlearn:new-goal", onNewGoalEvent);
     window.addEventListener("superlearn:new-flashcard", onNewFlashcardEvent);
+    window.addEventListener("superlearn:focus-node", onFocusNodeEvent);
     window.addEventListener("paste", onPaste);
     return () => {
       window.removeEventListener("superlearn:add-image", onAddImageEvent);
       window.removeEventListener("superlearn:add-pdf", onAddPdfEvent);
       window.removeEventListener("superlearn:fit-canvas", onFitEvent);
+      window.removeEventListener("superlearn:new-note", onNewNoteEvent);
+      window.removeEventListener("superlearn:new-pdf", onNewPdfEvent);
       window.removeEventListener("superlearn:new-goal", onNewGoalEvent);
       window.removeEventListener("superlearn:new-flashcard", onNewFlashcardEvent);
+      window.removeEventListener("superlearn:focus-node", onFocusNodeEvent);
       window.removeEventListener("paste", onPaste);
     };
-  }, [active, rf, spawnGoalAtCenter, spawnFlashcardAtCenter, addImageFilesToCanvas]);
+  }, [
+    active,
+    rf,
+    spawnNoteAtCenter,
+    spawnPdfAtCenter,
+    spawnGoalAtCenter,
+    spawnFlashcardAtCenter,
+    addImageFilesToCanvas,
+    focusNodeInViewport,
+    setSelectedCanvasIds,
+  ]);
 
   const runForceLayout = useCallback(() => {
     forceArrangeCanvas();

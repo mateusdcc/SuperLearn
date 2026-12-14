@@ -2,18 +2,25 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   ArrowRight,
+  BookOpenText,
   Check,
   ExternalLink,
+  FileText,
+  FileUp,
   Globe,
+  Highlighter,
   Layers,
   Link,
   Loader2,
   MessageSquareQuote,
   Plus,
+  Quote,
   Search,
   Settings,
+  SlidersHorizontal,
 } from "lucide-react";
 import { toast } from "sonner";
+import { navigateWorkspace } from "@/lib/workspaceNavigation";
 import { useInvestigationStore } from "@/store/useInvestigationStore";
 import {
   extractWikiLangFromUrl,
@@ -21,6 +28,10 @@ import {
   searchSentencesInContext,
   searchWebSources,
 } from "@/services/tauriBridge";
+import {
+  searchAcrossCanvasPdfs,
+  type PdfSearchMatch,
+} from "@/lib/pdfAssets";
 import type { OmnibarSearchTab, SentenceMatchItem } from "@/types/investigation";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
@@ -33,6 +44,7 @@ interface ResearchOmnibarProps {
 const FILTER_TABS: { id: OmnibarSearchTab; label: string }[] = [
   { id: "wikipedia", label: "Wikipedia" },
   { id: "sentences", label: "In Sentence" },
+  { id: "pdfs", label: "PDFs in here" },
   { id: "arxiv", label: "arXiv" },
   { id: "web", label: "Web" },
   { id: "all", label: "All" },
@@ -105,6 +117,31 @@ function ResearchOmnibarBody({
   const selectedCanvasIds = useInvestigationStore((s) => s.selectedCanvasIds);
   const appSettings = useInvestigationStore((s) => s.appSettings);
   const setSettingsOpen = useInvestigationStore((s) => s.setSettingsOpen);
+  const updatePdfNode = useInvestigationStore((s) => s.updatePdfNode);
+  const extractPdfQuoteToNote = useInvestigationStore(
+    (s) => s.extractPdfQuoteToNote
+  );
+  const setSelectedItem = useInvestigationStore((s) => s.setSelectedItem);
+  const setRightPanelOpen = useInvestigationStore((s) => s.setRightPanelOpen);
+
+  const canvasPdfs = useMemo(
+    () => (session.pdfs || []).filter((p) => Boolean(p.src)),
+    [session.pdfs]
+  );
+  const [excludedPdfIds, setExcludedPdfIds] = useState<string[]>([]);
+  const [pdfSourcesExpanded, setPdfSourcesExpanded] = useState(true);
+  const [selectedPdfMatchIds, setSelectedPdfMatchIds] = useState<string[]>([]);
+
+  const selectedPdfIdSet = useMemo(() => {
+    const excluded = new Set(excludedPdfIds);
+    return new Set(canvasPdfs.filter((p) => !excluded.has(p.id)).map((p) => p.id));
+  }, [canvasPdfs, excludedPdfIds]);
+
+  const togglePdfSource = (pdfId: string) => {
+    setExcludedPdfIds((prev) =>
+      prev.includes(pdfId) ? prev.filter((id) => id !== pdfId) : [...prev, pdfId]
+    );
+  };
 
   const wikiLanguages =
     appSettings.wikipediaLanguages && appSettings.wikipediaLanguages.length > 0
@@ -181,6 +218,7 @@ function ResearchOmnibarBody({
       }
       setActiveIdx(0);
       setSelectedSentenceIds([]);
+      setSelectedPdfMatchIds([]);
       setTimeout(() => inputRef.current?.focus(), 30);
     }
   }, [open, seedQuery, initialTab, appSettings.defaultSearchTab, visibleTabs]);
@@ -195,6 +233,7 @@ function ResearchOmnibarBody({
       setDebouncedQuery(trimmed);
       setActiveIdx(0);
       setSelectedSentenceIds([]);
+      setSelectedPdfMatchIds([]);
     }, appSettings.searchDebounceMs || 280);
     return () => clearTimeout(t);
   }, [input, appSettings.searchDebounceMs]);
@@ -202,10 +241,12 @@ function ResearchOmnibarBody({
   const isDirectUrl =
     input.trim().startsWith("http://") || input.trim().startsWith("https://");
   const isSentenceMode = filter === "sentences";
+  const isPdfSearchMode = filter === "pdfs";
 
   const wikiLangKey = wikiLanguages.join(",");
   const providersKey = `${enabledProviders.wikipedia}-${enabledProviders.arxiv}-${enabledProviders.web}`;
   const sentenceSourcesKey = `${sentenceSources.wikipedia}-${sentenceSources.hackerNews}-${sentenceSources.reddit}`;
+  const selectedPdfKey = Array.from(selectedPdfIdSet).sort().join(",");
 
   const searchQuery = useQuery({
     queryKey: [
@@ -217,13 +258,21 @@ function ResearchOmnibarBody({
       providersKey,
     ],
     queryFn: () =>
-      searchWebSources(debouncedQuery, filter === "sentences" ? "all" : filter, {
-        wikipediaLanguages: wikiLanguages,
-        maxResults: appSettings.searchMaxResults,
-        enabledProviders,
-      }),
+      searchWebSources(
+        debouncedQuery,
+        filter === "sentences" || filter === "pdfs" ? "all" : filter,
+        {
+          wikipediaLanguages: wikiLanguages,
+          maxResults: appSettings.searchMaxResults,
+          enabledProviders,
+        }
+      ),
     enabled:
-      open && !isSentenceMode && !isDirectUrl && debouncedQuery.length >= 2,
+      open &&
+      !isSentenceMode &&
+      !isPdfSearchMode &&
+      !isDirectUrl &&
+      debouncedQuery.length >= 2,
     staleTime: 1000 * 60 * 5,
   });
 
@@ -244,6 +293,19 @@ function ResearchOmnibarBody({
     enabled:
       open && isSentenceMode && !isDirectUrl && debouncedQuery.length >= 2,
     staleTime: 1000 * 60 * 5,
+  });
+
+  const pdfSearchQuery = useQuery({
+    queryKey: ["omnibar-pdfs", debouncedQuery, selectedPdfKey, canvasPdfs.length],
+    queryFn: () =>
+      searchAcrossCanvasPdfs(canvasPdfs, selectedPdfIdSet, debouncedQuery, 50),
+    enabled:
+      open &&
+      isPdfSearchMode &&
+      !isDirectUrl &&
+      debouncedQuery.length >= 2 &&
+      selectedPdfIdSet.size > 0,
+    staleTime: 1000 * 60 * 2,
   });
 
   const appendMutation = useMutation({
@@ -279,6 +341,54 @@ function ResearchOmnibarBody({
 
   const results = searchQuery.data || [];
   const sentenceResults = sentenceQuery.data || [];
+  const pdfResults = pdfSearchQuery.data || [];
+
+  const jumpToPdfMatch = (match: PdfSearchMatch) => {
+    // If this PDF lives inside an archive folder, open that archive first
+    const ownerArchive = (session.archives || []).find((a) =>
+      a.memberIds.includes(match.pdfId)
+    );
+    navigateWorkspace(
+      { archiveId: ownerArchive ? ownerArchive.id : null, mode: "canvas" },
+      () => {
+        updatePdfNode(match.pdfId, { currentPage: match.page });
+        setSelectedItem({ type: "pdf", id: match.pdfId });
+        setRightPanelOpen(true);
+        window.dispatchEvent(
+          new CustomEvent("superlearn:focus-node", {
+            detail: { nodeId: match.pdfId },
+          })
+        );
+      }
+    );
+    setOpen(false);
+    toast.success(`Jumped to "${match.pdfTitle}" · p. ${match.page}`);
+  };
+
+  const togglePdfMatchSelection = (id: string) => {
+    setSelectedPdfMatchIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const commitSelectedPdfMatches = (explicitItems?: PdfSearchMatch[]) => {
+    const picked =
+      explicitItems ??
+      pdfResults.filter((m) => selectedPdfMatchIds.includes(m.id));
+    if (picked.length === 0) return;
+    let lastCreatedId: string | null = null;
+    for (const m of picked) {
+      const created = extractPdfQuoteToNote(m.pdfId, m.page, m.excerpt);
+      if (created) lastCreatedId = created.id;
+    }
+    if (lastCreatedId) onCardSpawned?.(lastCreatedId);
+    toast.success(
+      `Extracted ${picked.length} PDF passage${picked.length === 1 ? "" : "s"} to linked note${picked.length === 1 ? "" : "s"}`
+    );
+    setOpen(false);
+    setInput("");
+    setSelectedPdfMatchIds([]);
+  };
 
   const toggleSentenceSelection = (id: string) => {
     setSelectedSentenceIds((prev) =>
@@ -340,6 +450,8 @@ function ResearchOmnibarBody({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     const activeListLen = isSentenceMode
       ? sentenceResults.length
+      : isPdfSearchMode
+      ? pdfResults.length
       : results.length;
 
     if (e.key === "ArrowDown") {
@@ -376,6 +488,17 @@ function ResearchOmnibarBody({
         return;
       }
 
+      if (isPdfSearchMode) {
+        if (selectedPdfMatchIds.length > 0) {
+          commitSelectedPdfMatches();
+        } else if (pdfResults[activeIdx]) {
+          jumpToPdfMatch(pdfResults[activeIdx]);
+        } else if (input.trim().length >= 2) {
+          setDebouncedQuery(input.trim());
+        }
+        return;
+      }
+
       if (results[activeIdx]) {
         appendMutation.mutate({
           url: results[activeIdx].url,
@@ -389,7 +512,11 @@ function ResearchOmnibarBody({
 
   const isBusy =
     appendMutation.isPending ||
-    (isSentenceMode ? sentenceQuery.isFetching : searchQuery.isFetching);
+    (isSentenceMode
+      ? sentenceQuery.isFetching
+      : isPdfSearchMode
+      ? pdfSearchQuery.isFetching
+      : searchQuery.isFetching);
 
   const selectedCount = selectedSentenceIds.length;
   const selectableSentences = useMemo(
@@ -416,6 +543,8 @@ function ResearchOmnibarBody({
             <Link className="h-4 w-4 shrink-0 text-blue-600" />
           ) : isSentenceMode ? (
             <MessageSquareQuote className="h-4 w-4 shrink-0 text-sky-600" />
+          ) : isPdfSearchMode ? (
+            <BookOpenText className="h-4 w-4 shrink-0 text-rose-600" />
           ) : (
             <Search className="h-4 w-4 shrink-0 text-zinc-400" />
           )}
@@ -428,6 +557,8 @@ function ResearchOmnibarBody({
             placeholder={
               isSentenceMode
                 ? "Find real sentences using a word (e.g. anhedonia)..."
+                : isPdfSearchMode
+                ? "Search across every page of the PDFs on this canvas..."
                 : "Search Wikipedia, arXiv, web, or paste any URL to append to canvas..."
             }
             className="h-7 flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
@@ -478,13 +609,99 @@ function ResearchOmnibarBody({
                 <Settings className="h-2.5 w-2.5 text-zinc-400" />
               </button>
             )}
+            {isPdfSearchMode && canvasPdfs.length > 0 && (
+              <button
+                type="button"
+                aria-label="Toggle PDF source filter"
+                aria-expanded={pdfSourcesExpanded}
+                title="Select or unselect which PDFs on this canvas to search"
+                onClick={() => setPdfSourcesExpanded((v) => !v)}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium transition-colors",
+                  pdfSourcesExpanded
+                    ? "border-rose-300 bg-rose-50 text-rose-800"
+                    : "border-zinc-200 bg-white text-zinc-600 hover:border-zinc-400 hover:text-zinc-950"
+                )}
+              >
+                <SlidersHorizontal className="h-2.5 w-2.5" />
+                {selectedPdfIdSet.size}/{canvasPdfs.length} PDFs
+              </button>
+            )}
             <span className="hidden font-mono text-[10px] text-zinc-400 sm:inline">
               {isSentenceMode
                 ? "click select · ↵ stack"
+                : isPdfSearchMode
+                ? "↵ jump to page · click to pin"
                 : "↵ append · ⇧↵ keep open"}
             </span>
           </div>
         </div>
+
+        {/* Per-PDF Source Selector Strip (for book-based research across multiple PDFs) */}
+        {isPdfSearchMode && canvasPdfs.length > 0 && pdfSourcesExpanded && (
+          <div
+            data-testid="pdf-search-sources-bar"
+            className="flex flex-wrap items-center gap-1.5 border-b border-rose-100 bg-rose-50/40 px-3.5 py-2"
+          >
+            <span className="mr-0.5 text-[10px] font-semibold uppercase tracking-wider text-rose-700/80">
+              Sources:
+            </span>
+            {canvasPdfs.map((pdf) => {
+              const included = selectedPdfIdSet.has(pdf.id);
+              return (
+                <button
+                  key={pdf.id}
+                  type="button"
+                  aria-pressed={included}
+                  aria-label={`Filter PDF source ${pdf.title}`}
+                  onClick={() => togglePdfSource(pdf.id)}
+                  className={cn(
+                    "inline-flex max-w-[200px] items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                    included
+                      ? "border-rose-300 bg-white text-zinc-900 shadow-2xs"
+                      : "border-zinc-200 bg-zinc-100/70 text-zinc-400 line-through hover:text-zinc-600"
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border",
+                      included
+                        ? "border-rose-600 bg-rose-600 text-white"
+                        : "border-zinc-300 bg-white"
+                    )}
+                  >
+                    {included && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                  </span>
+                  <span className="truncate">{pdf.title || pdf.fileName}</span>
+                  <span className="shrink-0 font-mono text-[9.5px] text-zinc-400">
+                    {pdf.pageCount}p
+                  </span>
+                </button>
+              );
+            })}
+            {canvasPdfs.length > 1 && (
+              <div className="ml-auto flex items-center gap-1.5 text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => setExcludedPdfIds([])}
+                  className="font-medium text-rose-700 hover:underline"
+                >
+                  All
+                </button>
+                <span className="text-zinc-300">·</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setExcludedPdfIds(canvasPdfs.map((p) => p.id))
+                  }
+                  className="font-medium text-zinc-500 hover:text-zinc-900 hover:underline"
+                >
+                  None
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Append-to-existing-stack context banner */}
         {isSentenceMode && appendTargetSource && (
@@ -679,6 +896,190 @@ function ResearchOmnibarBody({
                 })}
               </div>
             )
+          ) : isPdfSearchMode ? (
+            canvasPdfs.length === 0 ? (
+              <div className="flex flex-col items-center justify-center gap-2.5 py-8 text-center">
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-rose-200 bg-rose-50 text-rose-600">
+                  <FileText className="h-5 w-5" />
+                </div>
+                <div>
+                  <p className="text-xs font-semibold text-zinc-900">
+                    No loaded PDFs on this canvas yet
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-zinc-500">
+                    Drop a .pdf onto the canvas or upload one to search across every page.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpen(false);
+                    window.dispatchEvent(new CustomEvent("superlearn:add-pdf"));
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-zinc-800"
+                >
+                  <FileUp className="h-3.5 w-3.5" />
+                  Upload PDF to Canvas
+                </button>
+              </div>
+            ) : selectedPdfIdSet.size === 0 ? (
+              <p className="py-8 text-center text-xs text-muted-foreground">
+                All PDF sources are unselected. Click any PDF above to include it in search.
+              </p>
+            ) : input.trim().length < 2 ? (
+              <div className="space-y-2 p-2.5">
+                <p className="text-[11px] font-medium text-zinc-500">
+                  Searching {selectedPdfIdSet.size} of {canvasPdfs.length} PDF
+                  {canvasPdfs.length === 1 ? "" : "s"} on this canvas — type a concept,
+                  author, or phrase to search every page &amp; highlight.
+                </p>
+                <div className="space-y-1">
+                  {canvasPdfs
+                    .filter((p) => selectedPdfIdSet.has(p.id))
+                    .map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() =>
+                          jumpToPdfMatch({
+                            id: `open-${p.id}`,
+                            pdfId: p.id,
+                            pdfTitle: p.title,
+                            fileName: p.fileName,
+                            page: p.currentPage || 1,
+                            excerpt: "",
+                          })
+                        }
+                        className="flex w-full items-center justify-between rounded-lg border border-zinc-100 bg-white px-2.5 py-1.5 text-left text-xs hover:border-zinc-200 hover:bg-zinc-50"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <FileText className="h-3.5 w-3.5 shrink-0 text-rose-600" />
+                          <span className="truncate font-medium text-zinc-800">
+                            {p.title}
+                          </span>
+                        </span>
+                        <span className="shrink-0 font-mono text-[10px] text-zinc-400">
+                          p.{p.currentPage || 1}/{p.pageCount} · {(p.highlights || []).length} hl
+                        </span>
+                      </button>
+                    ))}
+                </div>
+              </div>
+            ) : pdfResults.length === 0 && !pdfSearchQuery.isFetching ? (
+              <p className="py-8 text-center text-xs text-muted-foreground">
+                No matches for &ldquo;{debouncedQuery}&rdquo; across the selected PDFs.
+              </p>
+            ) : (
+              <div className="space-y-1">
+                {pdfResults.length > 0 && (
+                  <div className="flex items-center justify-between px-2 py-1 text-[10.5px] text-zinc-500">
+                    <span>
+                      {pdfResults.length} passage
+                      {pdfResults.length === 1 ? "" : "s"} found across{" "}
+                      {selectedPdfIdSet.size} PDF
+                      {selectedPdfIdSet.size === 1 ? "" : "s"}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedPdfMatchIds(pdfResults.map((m) => m.id))
+                        }
+                        className="font-medium text-zinc-600 hover:text-zinc-950"
+                      >
+                        Select all
+                      </button>
+                      {selectedPdfMatchIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedPdfMatchIds([])}
+                          className="font-medium text-zinc-500 hover:text-zinc-900"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {pdfResults.map((match, idx) => {
+                  const isActive = idx === activeIdx;
+                  const isSelected = selectedPdfMatchIds.includes(match.id);
+                  return (
+                    <div
+                      key={match.id}
+                      data-testid={`pdf-search-result-${idx}`}
+                      onMouseEnter={() => setActiveIdx(idx)}
+                      className={cn(
+                        "flex items-start gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors",
+                        isSelected
+                          ? "border-rose-300 bg-rose-50/60"
+                          : isActive
+                          ? "border-zinc-200 bg-zinc-50"
+                          : "border-transparent hover:bg-zinc-50"
+                      )}
+                    >
+                      <button
+                        type="button"
+                        role="checkbox"
+                        aria-checked={isSelected}
+                        aria-label={`Select passage from ${match.pdfTitle} page ${match.page}`}
+                        onClick={() => togglePdfMatchSelection(match.id)}
+                        className={cn(
+                          "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors",
+                          isSelected
+                            ? "border-zinc-900 bg-zinc-900 text-white"
+                            : "border-zinc-300 bg-white hover:border-zinc-500"
+                        )}
+                      >
+                        {isSelected && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                      </button>
+
+                      <div
+                        className="min-w-0 flex-1 cursor-pointer"
+                        onClick={() => jumpToPdfMatch(match)}
+                      >
+                        <p className="text-[12.5px] leading-relaxed text-zinc-800">
+                          {renderHighlightedSentence(match.excerpt, debouncedQuery)}
+                        </p>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-400">
+                          <span className="inline-flex items-center gap-1 rounded bg-rose-100/80 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-rose-800">
+                            p. {match.page}
+                          </span>
+                          {match.isHighlight && (
+                            <span className="inline-flex items-center gap-0.5 rounded bg-amber-100 px-1.5 py-0.5 font-medium text-amber-800">
+                              <Highlighter className="h-2.5 w-2.5" />
+                              Highlight
+                            </span>
+                          )}
+                          <span className="truncate font-medium text-zinc-600">
+                            {match.pdfTitle}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 flex-col gap-1">
+                        <button
+                          type="button"
+                          onClick={() => jumpToPdfMatch(match)}
+                          className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[10px] font-medium text-zinc-700 hover:border-zinc-400 hover:text-zinc-950"
+                        >
+                          Open p.{match.page}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => commitSelectedPdfMatches([match])}
+                          className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[10px] font-medium text-zinc-600 hover:border-zinc-400 hover:text-zinc-950"
+                        >
+                          <Quote className="h-2.5 w-2.5" />
+                          To Note
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )
           ) : input.trim().length < 2 ? (
             <div className="space-y-1 p-1">
               <p className="px-2 py-1 text-[11px] font-medium text-zinc-400">
@@ -786,6 +1187,36 @@ function ResearchOmnibarBody({
                 : `Add as Stacked Web Note${
                     selectedCount > 0 ? ` (${selectedCount})` : ""
                   }`}
+            </button>
+          </div>
+        )}
+        {/* Sticky Multi-Select Footer Bar for PDFs in Here Mode */}
+        {isPdfSearchMode && pdfResults.length > 0 && (
+          <div className="flex items-center justify-between border-t border-zinc-200 bg-zinc-50/90 px-3.5 py-2">
+            <span className="text-[11px] text-zinc-600">
+              {selectedPdfMatchIds.length > 0 ? (
+                <>
+                  <strong className="text-zinc-900">
+                    {selectedPdfMatchIds.length}
+                  </strong>{" "}
+                  passage{selectedPdfMatchIds.length === 1 ? "" : "s"} selected
+                </>
+              ) : (
+                "Click any passage to jump to that page, or select passages to pin as Quote Notes"
+              )}
+            </span>
+
+            <button
+              type="button"
+              disabled={selectedPdfMatchIds.length === 0}
+              onClick={() => commitSelectedPdfMatches()}
+              className="inline-flex items-center gap-1.5 rounded-md bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Quote className="h-3.5 w-3.5" />
+              Pin as Quote Note{selectedPdfMatchIds.length > 1 ? "s" : ""}
+              {selectedPdfMatchIds.length > 0
+                ? ` (${selectedPdfMatchIds.length})`
+                : ""}
             </button>
           </div>
         )}

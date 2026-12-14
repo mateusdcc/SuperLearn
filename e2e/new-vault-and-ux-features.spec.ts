@@ -658,4 +658,225 @@ test.describe("Vault, Panels, Images, Sidebar UX & Tab Caching", () => {
 
     expect(errors).toEqual([]);
   });
+
+  test("Command Palette + custom hotkeys, PDF view settings (infinite/2-page/sepia), PDFs-in-here search with source toggles, and Cmd+O Universal Quick Switcher", async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    await page.goto("/");
+
+    // Helper: build a valid multi-page PDF 1.4 with distinct selectable text on each page
+    function buildMultiPagePdf(pageLines: string[]): Buffer {
+      const n = pageLines.length;
+      // Obj 1: Catalog, Obj 2: Pages, Obj 3: Font
+      // For each page i (0..n-1): Page obj = 4 + i*2, Content obj = 5 + i*2
+      const kidsRefs = pageLines.map((_, i) => `${4 + i * 2} 0 R`).join(" ");
+      const objects: string[] = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        `2 0 obj\n<< /Type /Pages /Kids [${kidsRefs}] /Count ${n} >>\nendobj\n`,
+        "3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+      ];
+      pageLines.forEach((line, i) => {
+        const pageObjNum = 4 + i * 2;
+        const contentObjNum = 5 + i * 2;
+        const escaped = line
+          .replace(/\\/g, "\\\\")
+          .replace(/\(/g, "\\(")
+          .replace(/\)/g, "\\)");
+        const stream = `BT\n/F1 18 Tf\n48 700 Td\n(${escaped}) Tj\nET\n`;
+        objects.push(
+          `${pageObjNum} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentObjNum} 0 R >>\nendobj\n`
+        );
+        objects.push(
+          `${contentObjNum} 0 obj\n<< /Length ${Buffer.byteLength(stream, "utf8")} >>\nstream\n${stream}endstream\nendobj\n`
+        );
+      });
+      let body = "%PDF-1.4\n";
+      const offsets: number[] = [0];
+      for (const obj of objects) {
+        offsets.push(Buffer.byteLength(body, "utf8"));
+        body += obj;
+      }
+      const xrefOffset = Buffer.byteLength(body, "utf8");
+      body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+      for (let i = 1; i <= objects.length; i++) {
+        body += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+      }
+      body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+      return Buffer.from(body, "utf8");
+    }
+
+    // 1. Settings -> Hotkeys: bind "New PDF Node (Upload or Drop PDF)" to Alt+P
+    await page.keyboard.press("ControlOrMeta+,");
+    const settingsDialog = page.getByTestId("obsidian-settings-dialog");
+    await expect(settingsDialog).toBeVisible();
+    await settingsDialog
+      .getByRole("button", { name: "Hotkeys", exact: true })
+      .click();
+    const rebindPdfBtn = settingsDialog.getByRole("button", {
+      name: "Rebind New PDF Node (Upload or Drop PDF)",
+    });
+    await expect(rebindPdfBtn).toBeVisible();
+    await rebindPdfBtn.click();
+    await page.keyboard.press("Alt+KeyP");
+    await expect(rebindPdfBtn).toContainText("⌥P");
+    await page.keyboard.press("Escape");
+    await expect(settingsDialog).toBeHidden();
+
+    // 2. Open Command Palette (Cmd+K) and verify New PDF Node appears with live ⌥P badge
+    await page.keyboard.press("ControlOrMeta+k");
+    const palette = page.getByTestId("command-palette-dialog");
+    await expect(palette).toBeVisible();
+    await palette.getByPlaceholder(/Search commands/i).fill("New PDF Node");
+    await expect(palette.getByText("New PDF Node (Upload or Drop PDF)")).toBeVisible();
+    await expect(palette.getByText("⌥P")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(palette).toBeHidden();
+
+    // 3. Trigger custom Alt+P keybind to spawn a PDF node
+    await page.keyboard.press("Alt+KeyP");
+    const pdfNodeA = page.locator(".react-flow__node-pdfCard").first();
+    await expect(pdfNodeA).toBeVisible();
+
+    // Upload a 2-page PDF into Book A
+    const bookABuffer = buildMultiPagePdf([
+      "Chapter one covers circadian biology basics",
+      "Chapter two discusses melatonin phase delay",
+    ]);
+    await pdfNodeA.locator('input[type="file"]').setInputFiles({
+      name: "circadian-book.pdf",
+      mimeType: "application/pdf",
+      buffer: bookABuffer,
+    });
+    await expect(pdfNodeA.getByTestId("pdf-page-surface")).toHaveCount(1, {
+      timeout: 15000,
+    });
+
+    // 4. Per-PDF view settings: switch to Infinite vertical scroll + Sepia theme + Two-Page spread
+    await pdfNodeA.getByRole("button", { name: "PDF view settings" }).click();
+    const pdfSettingsPopover = pdfNodeA.getByTestId("pdf-settings-popover");
+    await expect(pdfSettingsPopover).toBeVisible();
+
+    // Switch to Infinite vertical scroll -> both pages render vertically
+    await pdfSettingsPopover
+      .getByRole("button", { name: "PDF layout Infinite" })
+      .click();
+    await expect(
+      pdfNodeA.locator('[data-pdf-scroll-mode="continuous"]')
+    ).toBeVisible();
+    await expect(pdfNodeA.getByTestId("pdf-page-surface")).toHaveCount(2, {
+      timeout: 15000,
+    });
+
+    // Switch to Sepia theme -> data-pdf-tint="sepia"
+    await pdfSettingsPopover
+      .getByRole("button", { name: "PDF theme Sepia" })
+      .click();
+    await expect(pdfNodeA.locator('[data-pdf-tint="sepia"]')).toBeVisible();
+
+    // Switch to Two-page spread
+    await pdfSettingsPopover
+      .getByRole("button", { name: "PDF layout 2-Page" })
+      .click();
+    await expect(
+      pdfNodeA.locator('[data-pdf-scroll-mode="two-page"]')
+    ).toBeVisible();
+    await expect(pdfNodeA.getByTestId("pdf-page-surface")).toHaveCount(2);
+
+    await pdfSettingsPopover
+      .getByRole("button", { name: "Close PDF view settings" })
+      .click();
+
+    // Add a second PDF ("lithium-handbook.pdf") so we can test per-PDF source toggling
+    await page.keyboard.press("Alt+KeyP");
+    await expect(page.locator(".react-flow__node-pdfCard")).toHaveCount(2);
+    const pdfNodeB = page.locator(".react-flow__node-pdfCard", {
+      has: page.getByTestId("pdf-upload-dropzone"),
+    });
+    const bookBBuffer = buildMultiPagePdf([
+      "Lithium carbonate stabilizes mood cycling in bipolar disorder",
+    ]);
+    await pdfNodeB.locator('input[type="file"]').setInputFiles({
+      name: "lithium-handbook.pdf",
+      mimeType: "application/pdf",
+      buffer: bookBBuffer,
+    });
+    await expect(
+      page.locator(".react-flow__node-pdfCard", {
+        has: page.getByTestId("pdf-upload-dropzone"),
+      })
+    ).toHaveCount(0, { timeout: 15000 });
+
+    // 5. Search Omnibar -> "PDFs in here" with per-PDF source toggles + jump to page 2
+    await page.keyboard.press("/");
+    const omnibar = page.getByRole("dialog");
+    await omnibar.getByRole("button", { name: "PDFs in here" }).click();
+
+    const sourcesBar = omnibar.getByTestId("pdf-search-sources-bar");
+    await expect(sourcesBar).toBeVisible();
+    const filterA = sourcesBar.getByRole("button", {
+      name: /Filter PDF source circadian-book/i,
+    });
+    const filterB = sourcesBar.getByRole("button", {
+      name: /Filter PDF source lithium-handbook/i,
+    });
+    await expect(filterA).toHaveAttribute("aria-pressed", "true");
+    await expect(filterB).toHaveAttribute("aria-pressed", "true");
+
+    // Search for text on Page 2 of Book A
+    const omnibarInput = omnibar.getByPlaceholder(/Search across every page/i);
+    await omnibarInput.fill("melatonin");
+    const firstMatch = omnibar.getByTestId("pdf-search-result-0");
+    await expect(firstMatch).toBeVisible({ timeout: 10000 });
+    await expect(firstMatch).toContainText("p. 2");
+    await expect(firstMatch).toContainText("circadian-book");
+
+    // Unselect Book A -> melatonin disappears!
+    await filterA.click();
+    await expect(filterA).toHaveAttribute("aria-pressed", "false");
+    await expect(omnibar.getByText(/No matches for/i)).toBeVisible();
+
+    // Re-select Book A -> match returns, click Open p.2 -> opens Inspector at page 2!
+    await filterA.click();
+    await expect(firstMatch).toBeVisible({ timeout: 10000 });
+    await firstMatch.getByRole("button", { name: "Open p.2" }).click();
+    const pdfInspector = page.getByTestId("pdf-right-inspector");
+    await expect(pdfInspector).toBeVisible();
+    await expect(
+      pdfInspector.getByRole("textbox", { name: "Current PDF page" })
+    ).toHaveValue("2");
+
+    // 6. Universal Quick Switcher (Cmd+O): create a second canvas, then jump straight back to "circadian-book" across canvases!
+    await page.keyboard.press("ControlOrMeta+k");
+    const palette2 = page.getByTestId("command-palette-dialog");
+    await expect(palette2).toBeVisible();
+    await palette2.getByPlaceholder(/Search commands/i).fill("New Vault Folder");
+    await palette2
+      .getByText("New Vault Folder (Blank Canvas)")
+      .first()
+      .click();
+    // Wait until new blank canvas is active (0 pdf cards on the new blank canvas)
+    await expect(page.locator(".react-flow__node-pdfCard")).toHaveCount(0, {
+      timeout: 10000,
+    });
+
+    // Press Cmd+O to open Universal Quick Switcher and jump back to circadian-book across canvases!
+    await page.keyboard.press("ControlOrMeta+o");
+    const switcher = page.getByTestId("quick-switcher-dialog");
+    await expect(switcher).toBeVisible();
+    await switcher.getByLabel("Universal search").fill("circadian-book");
+    const pdfJumpItem = switcher.getByTestId("quick-switcher-item-0");
+    await expect(pdfJumpItem).toBeVisible();
+    await expect(pdfJumpItem).toContainText("circadian-book");
+    await pdfJumpItem.click();
+
+    // Confirm we switched back to the original canvas and opened circadian-book in the inspector!
+    await expect(switcher).toBeHidden();
+    await expect(page.locator(".react-flow__node-pdfCard")).toHaveCount(2, {
+      timeout: 10000,
+    });
+    await expect(page.getByTestId("pdf-right-inspector")).toBeVisible();
+
+    expect(errors).toEqual([]);
+  });
 });

@@ -40,6 +40,14 @@ import {
   HotkeyActionId,
   OmnibarSearchTab,
 } from "@/types/investigation";
+import {
+  COMMAND_ACTIONS,
+  formatHotkeyDisplay,
+  getActionHotkey,
+  keyboardEventToCombo,
+  normalizeHotkeyCombo,
+  type CommandActionId,
+} from "@/lib/commandActions";
 import { resolveActiveCliProvider } from "@/services/cliProvider";
 import { detectCliProviders } from "@/services/tauriBridge";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -95,9 +103,9 @@ const SECTION_META: Record<
   },
   hotkeys: {
     navLabel: "Hotkeys",
-    title: "Hotkeys",
+    title: "Hotkeys & Command Keybinds",
     subtitle:
-      "Click any keycap to rebind a single-key canvas shortcut. Press Esc to cancel.",
+      "Click any action to record a single key or modifier combo (e.g. ⌘⇧P, ⌥P, N). Press Esc to cancel.",
   },
   ai: {
     navLabel: "AI CLI",
@@ -193,85 +201,6 @@ const COLOR_OPTIONS: { color: CardColor; label: string; dot: string }[] = [
   { color: "rose", label: "Rose", dot: "bg-[#ffdce0] border-rose-400" },
 ];
 
-const HOTKEY_META: {
-  id: HotkeyActionId;
-  label: string;
-  description: string;
-}[] = [
-  {
-    id: "toggleCursor",
-    label: "Cursor",
-    description:
-      "Toggle between Pan (drag canvas) and Select (box-select) cursor modes.",
-  },
-  {
-    id: "omnibar",
-    label: "Append Wikipedia / Web page",
-    description: "Opens the spatial browser search & URL bar.",
-  },
-  {
-    id: "newNote",
-    label: "New personal field note",
-    description: "Creates a note card at the center of the viewport.",
-  },
-  {
-    id: "newGoal",
-    label: "New Goal / TODO node",
-    description: "Spawns a checklist goal card with per-item handles.",
-  },
-  {
-    id: "newFlashcard",
-    label: "New 3D Flashcard stack",
-    description: "Spawns a categorized layered flashcard deck on the canvas.",
-  },
-  {
-    id: "groupCards",
-    label: "Group into section",
-    description: "Wraps selected cards into a Heptabase section frame.",
-  },
-  {
-    id: "extractQuote",
-    label: "Extract quote / excerpt",
-    description: "Turns highlighted text or source excerpt into a linked note.",
-  },
-  {
-    id: "forceLayout",
-    label: "Sequential tree layout (L→R)",
-    description:
-      "Arranges your research graph into an ordered left-to-right reading tree.",
-  },
-  {
-    id: "linkMode",
-    label: "Link mode",
-    description: "Starts linking the selected card to the next card you click.",
-  },
-  {
-    id: "cycleColor",
-    label: "Cycle pastel card color",
-    description: "Rotates the selected card through Heptabase pastels.",
-  },
-  {
-    id: "toggleCollapse",
-    label: "Collapse / expand card",
-    description: "Folds or unfolds the selected card.",
-  },
-  {
-    id: "toggleSubgoals",
-    label: "Toggle Subgoals HUD",
-    description: "Shows or hides the floating folder subgoals panel.",
-  },
-  {
-    id: "fitBoard",
-    label: "Fit entire board",
-    description: "Zooms out so every card and section fits on screen.",
-  },
-  {
-    id: "zoomCard",
-    label: "Zoom to selected card",
-    description: "Centers and zooms onto the active card.",
-  },
-];
-
 interface SettingSearchEntry {
   id: string;
   section: SettingsSectionId;
@@ -297,7 +226,9 @@ function SettingsDialogBody() {
   const storeResetAppSettings = useInvestigationStore(
     (s) => s.resetAppSettings
   );
-  const storeUpdateHotkey = useInvestigationStore((s) => s.updateHotkey);
+  const storeUpdateCommandHotkey = useInvestigationStore(
+    (s) => s.updateCommandHotkey
+  );
   const storeResetHotkeys = useInvestigationStore((s) => s.resetHotkeys);
   const clearHistory = useInvestigationStore((s) => s.clearHistory);
   const resetActiveCase = useInvestigationStore((s) => s.resetActiveCase);
@@ -422,18 +353,24 @@ function SettingsDialogBody() {
     [scheduleParallelCommit]
   );
 
-  const updateHotkey = useCallback(
-    (action: HotkeyActionId, key: string) => {
-      const clean = key.trim().toLowerCase().slice(0, 1);
-      if (!clean) return;
+  const updateCommandHotkey = useCallback(
+    (action: CommandActionId, combo: string) => {
+      const clean = normalizeHotkeyCombo(combo);
+      const isLegacy = Object.prototype.hasOwnProperty.call(
+        DEFAULT_HOTKEYS,
+        action
+      );
       setOptimisticAppSettings((prev) => ({
         ...prev,
-        hotkeys: { ...prev.hotkeys, [action]: clean },
+        commandHotkeys: { ...(prev.commandHotkeys || {}), [action]: clean },
+        ...(isLegacy
+          ? { hotkeys: { ...prev.hotkeys, [action as HotkeyActionId]: clean } }
+          : {}),
       }));
       requestAnimationFrame(() => {
         startTransition(() => {
           try {
-            storeUpdateHotkey(action, clean);
+            storeUpdateCommandHotkey(action, clean);
             confirmedAppRef.current =
               useInvestigationStore.getState().appSettings;
           } catch {
@@ -443,13 +380,14 @@ function SettingsDialogBody() {
         });
       });
     },
-    [storeUpdateHotkey]
+    [storeUpdateCommandHotkey]
   );
 
   const resetHotkeys = useCallback(() => {
     setOptimisticAppSettings((prev) => ({
       ...prev,
       hotkeys: { ...DEFAULT_HOTKEYS },
+      commandHotkeys: {},
     }));
     requestAnimationFrame(() => {
       startTransition(() => {
@@ -476,9 +414,8 @@ function SettingsDialogBody() {
   const [section, setSection] = useState<SettingsSectionId>("general");
   const [searchQuery, setSearchQuery] = useState("");
   const [customWikiLang, setCustomWikiLang] = useState("");
-  const [recordingHotkey, setRecordingHotkey] = useState<HotkeyActionId | null>(
-    null
-  );
+  const [recordingHotkey, setRecordingHotkey] =
+    useState<CommandActionId | null>(null);
   const [scanningCli, setScanningCli] = useState(false);
   const [customModelEditing, setCustomModelEditing] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -528,9 +465,13 @@ function SettingsDialogBody() {
     };
   }, [isSearchingAi, cliProviders, setCliProviders]);
 
-  // Capture key press when rebinding a hotkey in Obsidian style
+  // Capture single key OR full modifier combo (e.g. ⌘⇧P, ⌥P, N) when rebinding any Command Palette action
   useEffect(() => {
-    if (!recordingHotkey) return;
+    if (!recordingHotkey) {
+      delete document.body.dataset.recordingHotkey;
+      return;
+    }
+    document.body.dataset.recordingHotkey = "true";
     const onKey = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
@@ -538,15 +479,36 @@ function SettingsDialogBody() {
         setRecordingHotkey(null);
         return;
       }
-      if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        updateHotkey(recordingHotkey, e.key);
-        toast.success(`Bound shortcut to "${e.key.toUpperCase()}"`);
+      if (e.key === "Backspace" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        updateCommandHotkey(recordingHotkey, "");
+        toast.info("Cleared shortcut");
         setRecordingHotkey(null);
+        return;
       }
+      const combo = keyboardEventToCombo(e);
+      if (!combo) return;
+      const conflict = COMMAND_ACTIONS.find(
+        (a) =>
+          a.id !== recordingHotkey &&
+          getActionHotkey(a.id, appSettings) === combo
+      );
+      updateCommandHotkey(recordingHotkey, combo);
+      const pretty = formatHotkeyDisplay(combo);
+      if (conflict) {
+        toast.warning(
+          `Bound to "${pretty}" (also used by "${conflict.label}")`
+        );
+      } else {
+        toast.success(`Bound shortcut to "${pretty}"`);
+      }
+      setRecordingHotkey(null);
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [recordingHotkey, updateHotkey]);
+    return () => {
+      delete document.body.dataset.recordingHotkey;
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [recordingHotkey, updateCommandHotkey, appSettings]);
 
   const handleScanCli = useCallback(async () => {
     setScanningCli(true);
@@ -968,6 +930,7 @@ function SettingsDialogBody() {
               <SelectContent>
                 <SelectItem value="wikipedia">Wikipedia</SelectItem>
                 <SelectItem value="sentences">In Sentence</SelectItem>
+                <SelectItem value="pdfs">PDFs in here</SelectItem>
                 <SelectItem value="arxiv">arXiv</SelectItem>
                 <SelectItem value="web">Web</SelectItem>
                 <SelectItem value="all">All</SelectItem>
@@ -1614,35 +1577,51 @@ function SettingsDialogBody() {
       },
 
       // ===================== 5. HOTKEYS =====================
-      ...HOTKEY_META.map((hk): SettingSearchEntry => {
-        const currentKey = appSettings.hotkeys[hk.id];
-        const isRecording = recordingHotkey === hk.id;
-        const isCustom = currentKey !== DEFAULT_HOTKEYS[hk.id];
+      ...COMMAND_ACTIONS.map((action): SettingSearchEntry => {
+        const currentCombo = getActionHotkey(action.id, appSettings);
+        const prettyCombo = formatHotkeyDisplay(currentCombo);
+        const defaultNorm = normalizeHotkeyCombo(action.defaultShortcut);
+        const isRecording = recordingHotkey === action.id;
+        const isCustom = currentCombo !== defaultNorm;
         return {
-          id: `hotkey-${hk.id}`,
+          id: `hotkey-${action.id}`,
           section: "hotkeys",
-          title: hk.label,
-          description: hk.description,
-          keywords: `hotkey shortcut keybind keyboard ${currentKey} ${hk.id}`,
+          title: action.label,
+          description: action.description,
+          keywords: `hotkey shortcut keybind keyboard command palette ${currentCombo} ${prettyCombo} ${action.id} ${action.keywords || ""}`,
           render: () => (
             <div
-              key={`hotkey-${hk.id}`}
+              key={`hotkey-${action.id}`}
               className="flex items-center justify-between gap-4 border-b border-zinc-100 py-3 last:border-b-0"
             >
               <div className="min-w-0">
-                <p className="text-xs font-medium text-zinc-900">{hk.label}</p>
+                <p className="text-xs font-medium text-zinc-900">
+                  {action.label}
+                </p>
                 <p className="mt-0.5 text-[11px] text-zinc-500">
-                  {hk.description}
+                  {action.description}
                 </p>
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
+                {currentCombo && (
+                  <button
+                    type="button"
+                    title="Clear shortcut"
+                    aria-label={`Clear shortcut for ${action.label}`}
+                    onClick={() => updateCommandHotkey(action.id, "")}
+                    className="rounded p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
                 {isCustom && (
                   <button
                     type="button"
                     title="Reset to default"
+                    aria-label={`Reset shortcut for ${action.label}`}
                     onClick={() =>
-                      updateHotkey(hk.id, DEFAULT_HOTKEYS[hk.id])
+                      updateCommandHotkey(action.id, action.defaultShortcut)
                     }
                     className="rounded p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
                   >
@@ -1651,18 +1630,22 @@ function SettingsDialogBody() {
                 )}
                 <button
                   type="button"
-                  aria-label={`Rebind ${hk.label}`}
+                  aria-label={`Rebind ${action.label}`}
                   onClick={() =>
-                    setRecordingHotkey(isRecording ? null : hk.id)
+                    setRecordingHotkey(isRecording ? null : action.id)
                   }
                   className={cn(
-                    "min-w-[44px] rounded-md border px-2.5 py-1 text-center font-mono text-xs font-medium transition-colors",
+                    "min-w-[68px] rounded-md border px-2.5 py-1 text-center font-mono text-xs font-medium transition-colors",
                     isRecording
                       ? "border-zinc-900 bg-zinc-900 text-white"
-                      : "border-zinc-200 bg-zinc-50 text-zinc-800 hover:border-zinc-400 hover:bg-zinc-100"
+                      : prettyCombo
+                      ? "border-zinc-200 bg-zinc-50 text-zinc-800 hover:border-zinc-400 hover:bg-zinc-100"
+                      : "border-dashed border-zinc-200 bg-white text-zinc-400 hover:border-zinc-400 hover:text-zinc-700"
                   )}
                 >
-                  {isRecording ? "Press key..." : currentKey.toUpperCase()}
+                  {isRecording
+                    ? "Press keys…"
+                    : prettyCombo || "Set key"}
                 </button>
               </div>
             </div>
@@ -2100,7 +2083,7 @@ function SettingsDialogBody() {
     addCustomWikiLang,
     updateAppSettings,
     recordingHotkey,
-    updateHotkey,
+    updateCommandHotkey,
     cliSettings,
     updateCliSettings,
     installedCli,
