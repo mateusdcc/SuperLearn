@@ -19,8 +19,8 @@ async function openNewCanvas(page: Page) {
   }, storeUrl);
 }
 
-async function seedArticle(page: Page) {
-  return page.evaluate(async (url) => {
+async function seedArticle(page: Page, introduction = "") {
+  return page.evaluate(async ({ url, introduction }) => {
     const loadedModule = performance.getEntriesByType("resource").find((entry) => new URL(entry.name).pathname === url);
     const { useInvestigationStore: store }: { useInvestigationStore: Workspace } = await import(loadedModule?.name ?? url);
     return store.getState().spawnBrowserCardFromArticle({
@@ -29,11 +29,11 @@ async function seedArticle(page: Page) {
       domain: "en.wikipedia.org",
       source_kind: "wikipedia",
       excerpt: "Automatic threat responses and associated cognitive activity.",
-      markdown: "Automatic threat responses and associated cognitive activity.\n\n## Biology\n\nNeural circuits coordinate threat responses.\n\n## Psychology\n\nCognitive appraisal changes how anxiety is experienced.",
+      markdown: `Automatic threat responses and associated cognitive activity.\n\n${introduction}\n\n## Biology\n\nNeural circuits coordinate threat responses.\n\n## Psychology\n\nCognitive appraisal changes how anxiety is experienced.`,
       word_count: 25,
       fetched_at: new Date().toISOString(),
     }, undefined, { x: 110, y: 130 }).id;
-  }, storeUrl);
+  }, { url: storeUrl, introduction });
 }
 
 test("aggregates nested note checklists into a chosen parent and inherits child subgoals", async ({ page }) => {
@@ -119,6 +119,36 @@ test("saves a selected Wikipedia passage and uses editable chapter views in a st
   await stack.getByRole("button", { name: "Remove card from stack", exact: true }).click();
   await expect(stack.getByRole("button", { name: "Biology", exact: true })).toHaveCount(0);
   await expect(page.locator(".react-flow__node-browserCard:not(.stack-member)")).toHaveCount(1);
+});
+
+test("scrolls a Wikipedia chapter without turning the stack on trackpad drift", async ({ page }) => {
+  await openNewCanvas(page);
+  const introduction = Array.from({ length: 30 }, (_, i) =>
+    `Paragraph ${i + 1}. Researchers discuss how attention and learning shape responses to uncertainty.`).join("\n\n");
+  const sourceId = await seedArticle(page, introduction);
+  await node(page, sourceId).locator("[data-node-header]").click({ button: "right" });
+  await canvasMenu(page).getByText("Split Wikipedia into chapter stack", { exact: true }).click();
+  const stack = page.locator(".react-flow__node-stackCard");
+  const chapter = page.locator(".stack-member.react-flow__node-browserCard");
+  const reader = chapter.locator(".nowheel").filter({ hasText: "Paragraph 1." });
+
+  await reader.hover();
+  await page.mouse.wheel(0, 140);
+  await expect.poll(() => reader.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  await reader.evaluate((element) => {
+    // A vertical trackpad gesture can end with a small horizontal-only event.
+    element.dispatchEvent(new WheelEvent("wheel", { deltaY: 30, bubbles: true, cancelable: true }));
+    element.dispatchEvent(new WheelEvent("wheel", { deltaX: -12, bubbles: true, cancelable: true }));
+  });
+  await expect(stack.getByText("1/3", { exact: true })).toBeVisible();
+
+  await stack.locator("[data-stack-header]").hover();
+  await page.mouse.wheel(0, 100);
+  await expect(stack.getByText("1/3", { exact: true })).toBeVisible();
+  await page.waitForTimeout(310);
+  await reader.hover();
+  await page.mouse.wheel(100, 0);
+  await expect(chapter.getByText("Neural circuits coordinate threat responses.")).toBeVisible();
 });
 
 test("drops mixed cards after the stack unlocks and exposes individually hideable outputs", async ({ page }) => {

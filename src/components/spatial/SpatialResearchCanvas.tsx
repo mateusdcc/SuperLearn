@@ -171,6 +171,7 @@ import { ArchiveBreadcrumbBar } from "./canvas/ArchiveBreadcrumbBar";
 
 bootstrapSuperLearnKernel();
 const nodeTypes = kernel.nodes.getFlowNodeTypes();
+const STACK_WHEEL_IDLE_MS = 280;
 
 function SpatialCanvasInner({ active }: { active: boolean }) {
   const rf = useReactFlow();
@@ -991,19 +992,22 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   }, [sources, notes, goals, flashcards, images, pdfs, archives, symlinks, cardLayouts]);
 
   const lastStackWheel = useRef({ id: "", time: 0 });
+  const lastVerticalStackWheel = useRef({ id: "", time: 0 });
   useEffect(() => {
     const root = canvasRootRef.current;
     if (!root || !active) return;
 
-    const flip = (target: Element, delta: number) => {
-      const stackId = target.closest<HTMLElement>("[data-stack-id]")?.dataset.stackId
-        ?? target.closest<HTMLElement>("[data-stack-parent]")?.dataset.stackParent;
-      const members = stackId ? stackItems.get(stackId) : undefined;
-      if (!stackId || !members || members.length < 2) return false;
+    const flip = (stackId: string, delta: number, vertical = false) => {
+      const members = stackItems.get(stackId);
+      if (!members || members.length < 2) return false;
+      const { archives, sources } = useInvestigationStore.getState().getActiveSession();
+      const stack = archives.find(({ id }) => id === stackId)?.stack;
+      if (vertical && sources.some(({ id, sourceKind }) => id === stack?.originalId && sourceKind === "wikipedia")) {
+        return false;
+      }
       const now = performance.now();
-      if (lastStackWheel.current.id !== stackId || now - lastStackWheel.current.time > 280) {
-        const stack = useInvestigationStore.getState().getActiveSession().archives.find(({ id }) => id === stackId);
-        const index = Math.max(0, members.findIndex(({ id }) => id === stack?.stack?.activeMemberId));
+      if (lastStackWheel.current.id !== stackId || now - lastStackWheel.current.time > STACK_WHEEL_IDLE_MS) {
+        const index = Math.max(0, members.findIndex(({ id }) => id === stack?.activeMemberId));
         setStackMember(stackId, members[(index + Math.sign(delta) + members.length) % members.length].id);
       }
       lastStackWheel.current = { id: stackId, time: now };
@@ -1013,26 +1017,39 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     const onWheel = (event: WheelEvent) => {
       if (!(event.target instanceof Element) || isDraggingRef.current ||
           marqueeDraggingRef.current || event.ctrlKey || event.metaKey) return;
-      const card = event.target.closest("[data-stack-parent]");
-      const header = event.target.closest("[data-stack-header]");
+      const card = event.target.closest<HTMLElement>("[data-stack-parent]");
+      const stackId = event.target.closest<HTMLElement>("[data-stack-id]")?.dataset.stackId ?? card?.dataset.stackParent;
+      if (!stackId) return;
+
       const horizontal = getHorizontalWheelDelta(event);
-      const delta = horizontal || (header ? event.deltaY : 0);
-      if (!delta || (!header && !card && !event.target.closest("[data-stack-id]"))) return;
+      const vertical = !horizontal && Boolean(event.target.closest("[data-stack-header]"));
+      const delta = horizontal || (vertical ? event.deltaY : 0);
+      const now = performance.now();
+      if (!horizontal && event.deltaY) lastVerticalStackWheel.current = { id: stackId, time: now };
+      if (!delta) return;
+
+      // The tail of a vertical trackpad gesture can have only a horizontal delta.
+      const lastVertical = lastVerticalStackWheel.current;
+      if (horizontal && !event.shiftKey && lastVertical.id === stackId && now - lastVertical.time <= STACK_WHEEL_IDLE_MS) {
+        lastVerticalStackWheel.current = { id: stackId, time: now };
+        event.stopPropagation();
+        return;
+      }
       if (horizontal && canScrollHorizontally(event.target, card, horizontal)) {
         event.stopPropagation();
         return;
       }
-      if (flip(event.target, delta)) {
+      if (flip(stackId, delta, vertical)) {
         event.preventDefault();
         event.stopPropagation();
       }
     };
 
     const onFrameEdge = (event: Event) => {
-      if (event.target instanceof HTMLIFrameElement && event.target.closest("[data-stack-parent]")) {
-        const direction = (event as CustomEvent<number>).detail;
-        if (direction === -1 || direction === 1) flip(event.target, direction);
-      }
+      if (!(event.target instanceof HTMLIFrameElement)) return;
+      const stackId = event.target.closest<HTMLElement>("[data-stack-parent]")?.dataset.stackParent;
+      const direction = (event as CustomEvent<number>).detail;
+      if (stackId && (direction === -1 || direction === 1)) flip(stackId, direction);
     };
 
     root.addEventListener("wheel", onWheel, { passive: false, capture: true });
