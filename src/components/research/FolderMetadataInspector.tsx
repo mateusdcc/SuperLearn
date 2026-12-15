@@ -289,7 +289,7 @@ export function FolderMetadataFields({
                     aria-pressed={sg.completed}
                     onClick={() => toggleSubgoal(sg.id, archiveId)}
                     className={cn(
-                      "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors",
+                      "flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors",
                       sg.completed
                         ? "border-zinc-900 bg-zinc-900 text-white"
                         : "border-zinc-300 bg-white hover:border-zinc-500"
@@ -310,7 +310,7 @@ export function FolderMetadataFields({
                         )
                       }
                       className={cn(
-                        "w-full bg-transparent text-xs font-medium text-zinc-900 focus:outline-none",
+                        "block h-4 w-full bg-transparent text-xs font-medium leading-4 text-zinc-900 focus:outline-none",
                         sg.completed && "text-zinc-400 line-through"
                       )}
                     />

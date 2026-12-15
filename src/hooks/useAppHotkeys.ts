@@ -93,6 +93,7 @@ export function useAppHotkeys() {
             store.omnibarOpen ||
             store.settingsOpen ||
             store.aiOrganizeOpen ||
+            store.aiCanvasCommandOpen ||
             store.vaultManagerOpen ||
             store.caseHubOpen)
         ) {
@@ -109,6 +110,7 @@ export function useAppHotkeys() {
 
         if (matchesHotkeyEvent(e, combo, { isTyping })) {
           e.preventDefault();
+          e.stopImmediatePropagation();
           runCommandAction(action.id);
           return;
         }

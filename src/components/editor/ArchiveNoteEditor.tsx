@@ -1,12 +1,23 @@
+import { MarkdownChecklist } from "@/lib/tiptapMarkdownChecklist";
+import { VaultMentionExtension } from "@/lib/tiptapVaultMention";
+import {
+  collectVaultMentionCandidates,
+  detectMentionTriggerInEditor,
+  filterVaultMentionCandidates,
+  navigateToVaultMention,
+  type MentionTriggerMatch,
+  type VaultMentionCandidate,
+} from "@/lib/vaultMentions";
+import { normalizeMarkdownChecklists } from "@/lib/noteSubgoals";
 import { navigateWorkspace } from "@/lib/workspaceNavigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
-import { Node as TiptapNode, mergeAttributes } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import Placeholder from "@tiptap/extension-placeholder";
 import Highlight from "@tiptap/extension-highlight";
 import TaskList from "@tiptap/extension-task-list";
 import TaskItem from "@tiptap/extension-task-item";
+import { VaultMentionMenu } from "./VaultMentionMenu";
 import {
   Archive,
   ArrowUpRight,
@@ -32,6 +43,7 @@ import {
 import { toast } from "sonner";
 import type { ArchiveNodeModel } from "@/types/investigation";
 import { FolderMetadataFields } from "@/components/research/FolderMetadataInspector";
+import { NodeHiddenMetadataRow } from "@/components/research/NodeHiddenMetadataRow";
 import { useInvestigationStore } from "@/store/useInvestigationStore";
 import {
   ArchiveMentionCandidate,
@@ -40,56 +52,6 @@ import {
 } from "@/lib/archiveUtils";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-
-/** Custom atomic TipTap inline node for @mentions inside Archive Summarization Notes */
-const ArchiveMentionExtension = TiptapNode.create({
-  name: "archiveMention",
-  group: "inline",
-  inline: true,
-  atom: true,
-  selectable: false,
-
-  addAttributes() {
-    return {
-      id: {
-        default: "",
-        parseHTML: (el) => el.getAttribute("data-archive-mention") || "",
-        renderHTML: (attrs) => ({ "data-archive-mention": attrs.id }),
-      },
-      label: {
-        default: "",
-        parseHTML: (el) =>
-          el.getAttribute("data-mention-label") ||
-          (el.textContent || "").replace(/^@/, ""),
-        renderHTML: (attrs) => ({ "data-mention-label": attrs.label }),
-      },
-      kind: {
-        default: "note",
-        parseHTML: (el) => el.getAttribute("data-mention-kind") || "note",
-        renderHTML: (attrs) => ({ "data-mention-kind": attrs.kind }),
-      },
-    };
-  },
-
-  parseHTML() {
-    return [{ tag: "span[data-archive-mention]" }];
-  },
-
-  renderHTML({ node, HTMLAttributes }) {
-    return [
-      "span",
-      mergeAttributes(HTMLAttributes, {
-        class:
-          "inline-flex items-center rounded bg-amber-100 px-1 py-0 text-[0.92em] font-medium text-amber-900 cursor-pointer",
-      }),
-      `@${node.attrs.label}`,
-    ];
-  },
-
-  renderText({ node }) {
-    return `@${node.attrs.label}`;
-  },
-});
 
 interface ArchiveNoteEditorProps {
   archive: ArchiveNodeModel;
@@ -101,6 +63,9 @@ export function ArchiveNoteEditor({
   onCollapse,
 }: ArchiveNoteEditorProps) {
   const session = useInvestigationStore((s) => s.getActiveSession());
+  const cases = useInvestigationStore((s) => s.cases);
+  const sessions = useInvestigationStore((s) => s.sessions);
+  const activeCaseId = useInvestigationStore((s) => s.activeCaseId);
   const appSettings = useInvestigationStore((s) => s.appSettings);
   const updateArchiveNode = useInvestigationStore((s) => s.updateArchiveNode);
   const addArchiveOutput = useInvestigationStore((s) => s.addArchiveOutput);
@@ -114,18 +79,13 @@ export function ArchiveNoteEditor({
     (s) => s.pushNoteFromArchiveOutput
   );
   const unarchiveNode = useInvestigationStore((s) => s.unarchiveNode);
-  const setSelectedItem = useInvestigationStore((s) => s.setSelectedItem);
 
   const [showMeta, setShowMeta] = useState(true);
   const [titleDraft, setTitleDraft] = useState(archive.title);
   const [newOutputDraft, setNewOutputDraft] = useState("");
 
-  // @mention autocomplete state
-  const [mentionState, setMentionState] = useState<{
-    query: string;
-    from: number;
-    to: number;
-  } | null>(null);
+  // @mention autocomplete state (vault-wide, with inside-archive items prioritized)
+  const [mentionState, setMentionState] = useState<MentionTriggerMatch | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
 
   const lastCommittedTitleRef = useRef(archive.title);
@@ -171,14 +131,22 @@ export function ArchiveNoteEditor({
     [archive.id, session]
   );
 
+  const vaultCandidates = useMemo(
+    () =>
+      collectVaultMentionCandidates(
+        cases,
+        sessions,
+        activeCaseId,
+        archive.id,
+        archive.id
+      ),
+    [cases, sessions, activeCaseId, archive.id]
+  );
+
   const filteredCandidates = useMemo(() => {
     if (!mentionState) return [];
-    const q = mentionState.query.trim().toLowerCase();
-    if (!q) return candidates.slice(0, 8);
-    return candidates
-      .filter((c) => c.title.toLowerCase().includes(q))
-      .slice(0, 8);
-  }, [candidates, mentionState]);
+    return filterVaultMentionCandidates(vaultCandidates, mentionState.query, 12);
+  }, [vaultCandidates, mentionState]);
 
   const resolvedOutputs = useMemo(
     () => resolveArchiveOutputs(archive.id, session.archives || [], true),
@@ -192,29 +160,15 @@ export function ArchiveNoteEditor({
   filteredRef.current = filteredCandidates;
   const mentionIdxRef = useRef(mentionIdx);
   mentionIdxRef.current = mentionIdx;
-  const insertMentionRef = useRef<(cand: ArchiveMentionCandidate) => void>(
-    () => {}
-  );
+  const insertMentionRef = useRef<
+    (cand: VaultMentionCandidate | ArchiveMentionCandidate) => void
+  >(() => {});
 
   const detectMentionTrigger = useCallback(
     (ed: NonNullable<ReturnType<typeof useEditor>>) => {
-      const { from, empty } = ed.state.selection;
-      if (!empty) {
-        setMentionState(null);
-        return;
-      }
-      const lookbackStart = Math.max(0, from - 48);
-      const textBefore = ed.state.doc.textBetween(
-        lookbackStart,
-        from,
-        "\n",
-        "\0"
-      );
-      const match = textBefore.match(/(?:^|\s)@([^\s@\0]{0,30})$/);
+      const match = detectMentionTriggerInEditor(ed);
       if (match) {
-        const query = match[1];
-        const triggerFrom = from - query.length - 1;
-        setMentionState({ query, from: triggerFrom, to: from });
+        setMentionState(match);
         setMentionIdx(0);
       } else {
         setMentionState(null);
@@ -228,14 +182,18 @@ export function ArchiveNoteEditor({
       StarterKit,
       Highlight,
       TaskList,
-      TaskItem.configure({ nested: true }),
-      ArchiveMentionExtension,
+      TaskItem.configure({
+        nested: true,
+        HTMLAttributes: { "data-type": "taskItem" },
+      }),
+      MarkdownChecklist,
+      VaultMentionExtension,
       Placeholder.configure({
         placeholder:
-          "Write your full archive summary... Type @ to mention any card inside this archive.",
+          "Write your full archive summary... Type @ to mention anything in your vault.",
       }),
     ],
-    content: archive.html,
+    content: normalizeMarkdownChecklists(archive.html),
     onUpdate: ({ editor: ed }) => {
       scheduleCommit({ html: ed.getHTML() });
       detectMentionTrigger(ed);
@@ -279,18 +237,19 @@ export function ArchiveNoteEditor({
   });
 
   const insertMention = useCallback(
-    (cand: ArchiveMentionCandidate) => {
+    (cand: VaultMentionCandidate | ArchiveMentionCandidate) => {
       if (!editor) return;
       const ms = mentionStateRef.current;
       const chain = editor.chain().focus();
       if (ms) {
         chain.deleteRange({ from: ms.from, to: ms.to });
       }
+      const caseId = "caseId" in cand ? cand.caseId : activeCaseId;
       chain
         .insertContent([
           {
-            type: "archiveMention",
-            attrs: { id: cand.id, label: cand.title, kind: cand.kind },
+            type: "vaultMention",
+            attrs: { id: cand.id, label: cand.title, kind: cand.kind, caseId },
           },
           { type: "text", text: " " },
         ])
@@ -298,7 +257,7 @@ export function ArchiveNoteEditor({
       setMentionState(null);
       flushPending();
     },
-    [editor, flushPending]
+    [editor, flushPending, activeCaseId]
   );
   insertMentionRef.current = insertMention;
 
@@ -312,21 +271,18 @@ export function ArchiveNoteEditor({
 
   const handleMentionClickInEditor = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = (e.target as HTMLElement | null)?.closest(
-      "[data-archive-mention]"
+      "[data-vault-mention], [data-archive-mention]"
     ) as HTMLElement | null;
     if (!target) return;
-    const id = target.getAttribute("data-archive-mention");
+    const id =
+      target.getAttribute("data-vault-mention") ||
+      target.getAttribute("data-archive-mention") ||
+      "";
     const kind = target.getAttribute("data-mention-kind");
-    if (!id) return;
-    if (kind === "source") {
-      setSelectedItem({ type: "source", id });
-    } else if (kind === "note") {
-      setSelectedItem({ type: "note", id });
-    } else if (kind === "archive") {
-      setSelectedItem({ type: "archive", id });
-    } else {
-      navigateWorkspace({ archiveId: archive.id, mode: "canvas" });
-    }
+    const caseId = target.getAttribute("data-mention-case-id");
+    const label = target.getAttribute("data-mention-label");
+    flushPending();
+    navigateToVaultMention({ id, kind, caseId, label });
   };
 
   const renderKindIcon = (kind: ArchiveMentionCandidate["kind"]) => {
@@ -474,57 +430,17 @@ export function ArchiveNoteEditor({
           </div>
         )}
 
-        {/* @-Mention Auto-Complete Dropdown */}
+        {/* @-Mention Auto-Complete Dropdown (Vault-wide) */}
         {mentionState && (
-          <div
-            role="listbox"
-            data-testid="archive-mention-menu"
-            className="mt-2 rounded-xl border border-amber-300/80 bg-white p-1.5 shadow-lg"
-          >
-            <div className="flex items-center justify-between px-2 py-1 text-[10px] font-medium text-zinc-400">
-              <span>
-                Mention item inside archive
-                {mentionState.query ? ` · "@${mentionState.query}"` : ""}
-              </span>
-              <span className="font-mono">↑↓ · ↵ insert</span>
-            </div>
-            {filteredCandidates.length === 0 ? (
-              <p className="px-2 py-2 text-xs text-zinc-400">
-                No matching cards inside this archive.
-              </p>
-            ) : (
-              <div className="space-y-0.5">
-                {filteredCandidates.map((cand, idx) => (
-                  <button
-                    key={cand.id}
-                    type="button"
-                    role="option"
-                    aria-selected={idx === mentionIdx}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      insertMention(cand);
-                    }}
-                    className={cn(
-                      "flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors",
-                      idx === mentionIdx
-                        ? "bg-amber-50 text-zinc-950"
-                        : "text-zinc-700 hover:bg-zinc-50"
-                    )}
-                  >
-                    <span className="flex min-w-0 items-center gap-2">
-                      {renderKindIcon(cand.kind)}
-                      <span className="truncate font-medium">{cand.title}</span>
-                    </span>
-                    <span className="shrink-0 font-mono text-[9.5px] uppercase text-zinc-400">
-                      {cand.viaArchiveTitle
-                        ? `↳ ${cand.viaArchiveTitle}`
-                        : cand.kind}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+          <VaultMentionMenu
+            query={mentionState.query}
+            candidates={filteredCandidates}
+            activeIdx={mentionIdx}
+            onHoverIdx={setMentionIdx}
+            onSelect={insertMention}
+            testId="archive-mention-menu"
+            title="Mention anything in vault"
+          />
         )}
 
         {/* TipTap Summarization Surface */}
@@ -538,6 +454,7 @@ export function ArchiveNoteEditor({
         {/* Archive Metadata Panel: Output Points (Own + Inherited) + Contents */}
         {showMeta && (
           <div className="mt-5 space-y-4 border-t border-[#e5dbc6] pt-4">
+            <NodeHiddenMetadataRow nodeId={archive.id} />
             {/* Output Points Metadata */}
             <div className="rounded-xl border border-[#e5dbc6] bg-[#f8f3e8]/75 p-3">
               <div className="mb-2 flex items-center justify-between gap-2">

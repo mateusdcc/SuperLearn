@@ -1,3 +1,6 @@
+import { getPdfBounds } from "@/lib/sourceViews";
+import { dispatchResearchCanvasAction } from "@/lib/commandActions";
+import { Scissors } from "lucide-react";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
@@ -45,124 +48,18 @@ import {
 import { ingestImageBlobToVault } from "@/lib/imageAssets";
 import { cn } from "@/lib/utils";
 
-export const DEFAULT_PDF_VIEW_SETTINGS: PdfViewSettings = {
-  scrollMode: "paginated",
-  fitMode: "fit-width",
-  pageGap: "normal",
-  readingTint: "paper",
-  showHighlights: true,
-  showPageNumbers: true,
-  rememberScrollPosition: true,
-};
+import {
+  DEFAULT_PDF_VIEW_SETTINGS,
+  HIGHLIGHT_SWATCHES,
+  PAGE_GAP_CLASS,
+  TINT_BG_CLASS,
+  type PdfDocumentViewerProps,
+  type PendingSelection,
+} from "@/plugins/pdf/constants";
+import { PdfPageSurface } from "@/plugins/pdf/PdfPageSurface";
+import { PdfPageContextMenu } from "@/plugins/pdf/PdfPageContextMenu";
 
-const HIGHLIGHT_SWATCHES: {
-  color: HighlightColor;
-  label: string;
-  bg: string;
-  overlay: string;
-}[] = [
-  {
-    color: "yellow",
-    label: "Yellow",
-    bg: "bg-amber-300 border-amber-400",
-    overlay: "bg-amber-300/45",
-  },
-  {
-    color: "green",
-    label: "Green",
-    bg: "bg-emerald-300 border-emerald-400",
-    overlay: "bg-emerald-300/45",
-  },
-  {
-    color: "blue",
-    label: "Blue",
-    bg: "bg-sky-300 border-sky-400",
-    overlay: "bg-sky-300/45",
-  },
-  {
-    color: "rose",
-    label: "Rose",
-    bg: "bg-rose-300 border-rose-400",
-    overlay: "bg-rose-300/45",
-  },
-];
-
-const OVERLAY_BY_COLOR: Record<HighlightColor, string> = {
-  yellow: "bg-amber-300/45 hover:bg-amber-300/65",
-  green: "bg-emerald-300/45 hover:bg-emerald-300/65",
-  blue: "bg-sky-300/45 hover:bg-sky-300/65",
-  rose: "bg-rose-300/45 hover:bg-rose-300/65",
-};
-
-const TINT_CANVAS_CLASS: Record<PdfReadingTint, string> = {
-  paper: "",
-  sepia: "[filter:sepia(0.32)_brightness(0.97)_contrast(0.98)]",
-  night: "[filter:invert(0.88)_hue-rotate(180deg)_contrast(0.95)]",
-};
-
-const TINT_BG_CLASS: Record<PdfReadingTint, string> = {
-  paper: "bg-zinc-100/80",
-  sepia: "bg-[#ede4d3]",
-  night: "bg-zinc-900",
-};
-
-const PAGE_GAP_CLASS: Record<PdfPageGap, string> = {
-  compact: "gap-2",
-  normal: "gap-4",
-  spacious: "gap-7",
-};
-
-interface TextSpanItem {
-  id: string;
-  str: string;
-  left: number;
-  top: number;
-  fontSize: number;
-  width: number;
-  angle: number;
-}
-
-interface PendingSelection {
-  page: number;
-  text: string;
-  rects: PdfHighlightRect[];
-}
-
-export interface PdfDocumentViewerProps {
-  pdf: PdfNodeModel;
-  vaultPath: string | null;
-  compact?: boolean;
-  onUpdatePdf: (
-    pdfId: string,
-    patch: Partial<
-      Pick<
-        PdfNodeModel,
-        | "title"
-        | "src"
-        | "fileName"
-        | "pageCount"
-        | "currentPage"
-        | "zoom"
-        | "extractedText"
-        | "viewSettings"
-      >
-    >
-  ) => void;
-  onAddHighlight: (
-    pdfId: string,
-    hl: Omit<PdfHighlight, "id" | "createdAt">
-  ) => void;
-  onRemoveHighlight: (pdfId: string, highlightId: string) => void;
-  onExtractQuote: (pdfId: string, page: number, text: string) => void;
-  onExtractImage: (
-    pdfId: string,
-    page: number,
-    title: string,
-    src: string,
-    dims?: { naturalWidth?: number; naturalHeight?: number }
-  ) => void;
-  onOpenInspector?: (pdfId: string) => void;
-}
+export { DEFAULT_PDF_VIEW_SETTINGS, type PdfDocumentViewerProps };
 
 export function PdfDocumentViewer({
   pdf,
@@ -194,6 +91,7 @@ export function PdfDocumentViewer({
   const [pendingSel, setPendingSel] = useState<PendingSelection | null>(null);
   const [activeHighlightId, setActiveHighlightId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [splitMenuOpen, setSplitMenuOpen] = useState(false);
   const [pageInputDraft, setPageInputDraft] = useState<string | null>(null);
 
   // Interactive crop-to-image mode
@@ -230,8 +128,57 @@ export function PdfDocumentViewer({
   );
 
   const totalPages = Math.max(1, doc?.numPages || pdf.pageCount || 1);
-  const pageNum = Math.max(1, Math.min(totalPages, pdf.currentPage || 1));
+  const { start: firstPage, end: lastPage } = getPdfBounds(pdf, totalPages);
+  const pageNum = Math.max(firstPage, Math.min(lastPage, pdf.currentPage || firstPage));
   const zoom = Math.max(0.6, Math.min(2.2, pdf.zoom || 1));
+
+  const latestPdfRef = useRef(pdf);
+  latestPdfRef.current = pdf;
+  const pinchRef = useRef(zoom);
+  pinchRef.current = zoom;
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    function applyZoom(next: number) {
+      const clamped = Math.max(0.6, Math.min(2.2, next));
+      pinchRef.current = clamped;
+      onUpdatePdf(pdf.id, { zoom: Math.round(clamped * 100) / 100 });
+    }
+    function wheel(event: WheelEvent) {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 120 : 1;
+      applyZoom(pinchRef.current * Math.exp(-event.deltaY * scale / 240));
+    }
+    let gestureZoom = pinchRef.current;
+    function gestureStart(event: Event) {
+      event.preventDefault();
+      event.stopPropagation();
+      gestureZoom = pinchRef.current;
+    }
+    function gestureChange(event: Event) {
+      gestureStartPrevention(event);
+      const scale = (event as Event & { scale?: number }).scale;
+      if (scale) applyZoom(gestureZoom * scale);
+    }
+    function gestureStartPrevention(event: Event) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    container.addEventListener("wheel", wheel, { passive: false });
+    container.addEventListener("gesturestart", gestureStart, { passive: false });
+    container.addEventListener("gesturechange", gestureChange, { passive: false });
+    container.addEventListener("gestureend", gestureStartPrevention, { passive: false });
+    // D3 handles canvas gestures on ancestors; stop native trackpad pinches at the reader.
+    return () => {
+      container.removeEventListener("wheel", wheel);
+      container.removeEventListener("gesturestart", gestureStart);
+      container.removeEventListener("gesturechange", gestureChange);
+      container.removeEventListener("gestureend", gestureStartPrevention);
+    };
+  }, [pdf.id, pdf.src, onUpdatePdf]);
 
   // Track container dimensions so PDF pages scale responsively for fit-width and fit-page
   useEffect(() => {
@@ -260,6 +207,7 @@ export function PdfDocumentViewer({
     }
     let cancelled = false;
     let destroyLoadedDoc: (() => Promise<void>) | null = null;
+    setDoc(null);
     setLoadingDoc(true);
     setLoadError(null);
     canvasMapRef.current.clear();
@@ -273,7 +221,7 @@ export function PdfDocumentViewer({
         }
         destroyLoadedDoc = destroy;
         setDoc(d);
-        if (d.numPages && d.numPages !== pdf.pageCount) {
+        if (d.numPages && d.numPages !== latestPdfRef.current.pageCount) {
           onUpdatePdf(pdf.id, { pageCount: d.numPages });
         }
       })
@@ -292,7 +240,7 @@ export function PdfDocumentViewer({
         void destroyLoadedDoc();
       }
     };
-  }, [pdf.src, pdf.id, pdf.pageCount, onUpdatePdf]);
+  }, [pdf.src, pdf.id, onUpdatePdf]);
 
   // Restore saved scroll position in continuous mode on initial mount
   useEffect(() => {
@@ -438,6 +386,8 @@ export function PdfDocumentViewer({
           src: saved.src,
           fileName: saved.fileName,
           pageCount: saved.pageCount,
+          pageRange: undefined,
+          showFullDocument: undefined,
           currentPage: 1,
           extractedText: saved.extractedText,
         });
@@ -594,25 +544,25 @@ export function PdfDocumentViewer({
   const visiblePages = useMemo(() => {
     if (!doc) return [pageNum];
     if (viewSettings.scrollMode === "continuous") {
-      return Array.from({ length: totalPages }, (_, i) => i + 1);
+      return Array.from({ length: lastPage - firstPage + 1 }, (_, i) => i + firstPage);
     }
     if (viewSettings.scrollMode === "two-page") {
-      const left = pageNum % 2 === 0 && pageNum > 1 ? pageNum - 1 : pageNum;
-      return left + 1 <= totalPages ? [left, left + 1] : [left];
+      const left = pageNum - (pageNum - firstPage) % 2;
+      return left + 1 <= lastPage ? [left, left + 1] : [left];
     }
     return [pageNum];
-  }, [doc, viewSettings.scrollMode, totalPages, pageNum]);
+  }, [doc, viewSettings.scrollMode, firstPage, lastPage, pageNum]);
 
   const pageStep = viewSettings.scrollMode === "two-page" ? 2 : 1;
   const goToPage = useCallback(
     (nextPage: number) => {
-      const clamped = Math.max(1, Math.min(totalPages, nextPage));
+      const clamped = Math.max(firstPage, Math.min(lastPage, nextPage));
       onUpdatePdf(pdf.id, { currentPage: clamped });
       if (viewSettings.scrollMode === "continuous") {
         scrollToPage(clamped);
       }
     },
-    [totalPages, onUpdatePdf, pdf.id, viewSettings.scrollMode, scrollToPage]
+    [firstPage, lastPage, onUpdatePdf, pdf.id, viewSettings.scrollMode, scrollToPage]
   );
 
   const registerPageCanvas = useCallback(
@@ -721,7 +671,7 @@ export function PdfDocumentViewer({
               <button
                 type="button"
                 aria-label="Previous PDF page"
-                disabled={pageNum <= 1}
+                disabled={pageNum <= firstPage}
                 onClick={() => goToPage(pageNum - pageStep)}
                 className="flex h-6 w-6 items-center justify-center rounded border border-zinc-200 text-zinc-600 hover:bg-zinc-100 disabled:opacity-35"
               >
@@ -754,12 +704,14 @@ export function PdfDocumentViewer({
                   }}
                   className="w-8 rounded border border-transparent bg-zinc-100/80 px-1 py-0.5 text-center font-mono text-[10.5px] text-zinc-900 focus:border-zinc-400 focus:bg-white focus:outline-none"
                 />
-                <span className="text-zinc-400">/ {totalPages}</span>
+                <span className="text-zinc-400">
+                  {firstPage > 1 || lastPage < totalPages ? ` / ${firstPage}–${lastPage}` : `/ ${totalPages}`}
+                </span>
               </div>
               <button
                 type="button"
                 aria-label="Next PDF page"
-                disabled={pageNum >= totalPages}
+                disabled={pageNum >= lastPage}
                 onClick={() => goToPage(pageNum + pageStep)}
                 className="flex h-6 w-6 items-center justify-center rounded border border-zinc-200 text-zinc-600 hover:bg-zinc-100 disabled:opacity-35"
               >
@@ -768,6 +720,29 @@ export function PdfDocumentViewer({
             </div>
 
             <div className="flex items-center gap-1">
+              <button type="button" aria-label="Split PDF" aria-expanded={splitMenuOpen}
+                title="Split at the current page. Right-click for page ranges."
+                className="rounded p-1 text-zinc-600 hover:bg-zinc-100"
+                onClick={() => dispatchResearchCanvasAction("splitPdf", pdf.id)}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setSplitMenuOpen((open) => !open);
+                }}>
+                <Scissors className="size-3.5" />
+              </button>
+              {pdf.pageRange && (
+                <button type="button" className="rounded px-1 text-[10px] text-zinc-600 hover:bg-zinc-100"
+                  onClick={() => dispatchResearchCanvasAction("toggleFullPdf", pdf.id)}>
+                  {pdf.showFullDocument ? "Page range" : "Full PDF"}
+                </button>
+              )}
+              {splitMenuOpen && (
+                <button type="button" className="absolute right-2 top-full z-40 rounded border bg-white p-2 shadow"
+                  onClick={() => { setSplitMenuOpen(false); dispatchResearchCanvasAction("splitPdfRanges", pdf.id); }}>
+                  Split PDF by page range…
+                </button>
+              )}
               <button
                 type="button"
                 aria-label="Zoom out PDF"
@@ -1136,6 +1111,7 @@ export function PdfDocumentViewer({
           {/* Scrollable PDF Viewport */}
           <div
             ref={containerRef}
+            data-testid="pdf-page-scroll"
             onScroll={handleContainerScroll}
             onClick={() => {
               if (settingsOpen) setSettingsOpen(false);
@@ -1288,632 +1264,3 @@ export function PdfDocumentViewer({
   );
 }
 
-interface PdfPageSurfaceProps {
-  doc: PDFDocumentProxy | null;
-  pageNumber: number;
-  totalPages: number;
-  containerWidth: number;
-  containerHeight: number;
-  zoom: number;
-  fitMode: PdfFitMode;
-  readingTint: PdfReadingTint;
-  showHighlights: boolean;
-  showPageNumber: boolean;
-  lazy: boolean;
-  cropMode: boolean;
-  highlights: PdfHighlight[];
-  activeHighlightId: string | null;
-  onSetActiveHighlight: (id: string | null) => void;
-  onSelectionCaptured: (sel: PendingSelection | null) => void;
-  onCropComplete: (rect: { x: number; y: number; w: number; h: number }) => void;
-  onExtractQuote: (text: string) => void;
-  onRemoveHighlight: (hlId: string) => void;
-  onOpenContextMenu: (
-    x: number,
-    y: number,
-    sel: PendingSelection | null
-  ) => void;
-  onRegisterCanvas: (page: number, canvas: HTMLCanvasElement | null) => void;
-  onRegisterPageProxy: (page: number, proxy: PDFPageProxy | null) => void;
-  onRegisterPageEl: (page: number, el: HTMLDivElement | null) => void;
-}
-
-function PdfPageSurface({
-  doc,
-  pageNumber,
-  totalPages,
-  containerWidth,
-  containerHeight,
-  zoom,
-  fitMode,
-  readingTint,
-  showHighlights,
-  showPageNumber,
-  lazy,
-  cropMode,
-  highlights,
-  activeHighlightId,
-  onSetActiveHighlight,
-  onSelectionCaptured,
-  onCropComplete,
-  onExtractQuote,
-  onRemoveHighlight,
-  onOpenContextMenu,
-  onRegisterCanvas,
-  onRegisterPageProxy,
-  onRegisterPageEl,
-}: PdfPageSurfaceProps) {
-  const wrapperRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-
-  const [inView, setInView] = useState(!lazy || pageNumber <= 3);
-  const [rendering, setRendering] = useState(false);
-  const [pageSize, setPageSize] = useState<{ width: number; height: number }>({
-    width: Math.max(240, Math.min(containerWidth, 520)),
-    height: Math.round(Math.max(240, Math.min(containerWidth, 520)) * 1.29),
-  });
-  const [textSpans, setTextSpans] = useState<TextSpanItem[]>([]);
-  const [cropStart, setCropStart] = useState<{ x: number; y: number } | null>(
-    null
-  );
-  const [cropRect, setCropRect] = useState<{
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-  } | null>(null);
-
-  useEffect(() => {
-    onRegisterPageEl(pageNumber, wrapperRef.current);
-    return () => onRegisterPageEl(pageNumber, null);
-  }, [pageNumber, onRegisterPageEl]);
-
-  useEffect(() => {
-    if (!lazy) {
-      setInView(true);
-      return;
-    }
-    const el = wrapperRef.current;
-    if (!el || typeof IntersectionObserver === "undefined") {
-      setInView(true);
-      return;
-    }
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (entries[0]?.isIntersecting) {
-          setInView(true);
-        }
-      },
-      { rootMargin: "450px 0px" }
-    );
-    io.observe(el);
-    return () => io.disconnect();
-  }, [lazy]);
-
-  useEffect(() => {
-    if (!doc || !inView || !canvasRef.current) return;
-    let cancelled = false;
-    let renderTask: ReturnType<PDFPageProxy["render"]> | null = null;
-    setRendering(true);
-
-    doc
-      .getPage(pageNumber)
-      .then(async (page) => {
-        if (cancelled || !canvasRef.current) return;
-        onRegisterPageProxy(pageNumber, page);
-
-        const baseViewport = page.getViewport({ scale: 1 });
-        let baseScale = 1;
-        if (fitMode === "fit-width") {
-          baseScale = Math.max(
-            0.4,
-            Math.min(2.4, containerWidth / baseViewport.width)
-          );
-        } else if (fitMode === "fit-page") {
-          const sx = containerWidth / baseViewport.width;
-          const sy = containerHeight / baseViewport.height;
-          baseScale = Math.max(0.35, Math.min(2.4, Math.min(sx, sy)));
-        } else {
-          baseScale = 1;
-        }
-        const cssScale = baseScale * zoom;
-        const cssViewport = page.getViewport({ scale: cssScale });
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const renderViewport = page.getViewport({ scale: cssScale * dpr });
-
-        const canvas = canvasRef.current;
-        canvas.width = Math.max(1, Math.floor(renderViewport.width));
-        canvas.height = Math.max(1, Math.floor(renderViewport.height));
-        setPageSize({
-          width: Math.max(1, Math.floor(cssViewport.width)),
-          height: Math.max(1, Math.floor(cssViewport.height)),
-        });
-
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return;
-
-        renderTask = page.render({
-          canvasContext: ctx,
-          viewport: renderViewport,
-          canvas,
-        });
-        await renderTask.promise;
-        if (cancelled) return;
-        onRegisterCanvas(pageNumber, canvas);
-
-        try {
-          const textContent = await page.getTextContent();
-          if (cancelled) return;
-          const spans: TextSpanItem[] = [];
-          textContent.items.forEach((item, idx) => {
-            if (!("str" in item) || !item.str) return;
-            const tx = pdfjsLib.Util.transform(
-              cssViewport.transform,
-              item.transform
-            );
-            const fontSize = Math.max(6, Math.hypot(tx[2], tx[3]));
-            const angle = Math.atan2(tx[1], tx[0]);
-            const width = Math.max(2, (item.width || 0) * cssScale);
-            spans.push({
-              id: `t-${pageNumber}-${idx}`,
-              str: item.str,
-              left: tx[4],
-              top: tx[5] - fontSize * 0.88,
-              fontSize,
-              width,
-              angle,
-            });
-          });
-          setTextSpans(spans);
-        } catch {
-          setTextSpans([]);
-        }
-      })
-      .catch(() => {
-        // ignore cancelled renders
-      })
-      .finally(() => {
-        if (!cancelled) setRendering(false);
-      });
-
-    return () => {
-      cancelled = true;
-      if (renderTask) {
-        try {
-          renderTask.cancel();
-        } catch {
-          // ignore
-        }
-      }
-    };
-  }, [
-    doc,
-    inView,
-    pageNumber,
-    containerWidth,
-    containerHeight,
-    zoom,
-    fitMode,
-    onRegisterCanvas,
-    onRegisterPageProxy,
-  ]);
-
-  const captureSelectionOnPage = useCallback((): PendingSelection | null => {
-    const wrapper = wrapperRef.current;
-    const sel = window.getSelection();
-    if (!wrapper || !sel || sel.isCollapsed || sel.rangeCount === 0) return null;
-    const text = sel.toString().replace(/\s+/g, " ").trim();
-    if (text.length < 2) return null;
-    const range = sel.getRangeAt(0);
-    if (
-      !wrapper.contains(range.startContainer) &&
-      !wrapper.contains(range.endContainer)
-    ) {
-      return null;
-    }
-
-    const wRect = wrapper.getBoundingClientRect();
-    if (wRect.width <= 0 || wRect.height <= 0) return null;
-
-    const rects: PdfHighlightRect[] = [];
-    for (const r of Array.from(range.getClientRects())) {
-      if (r.width < 1 || r.height < 1) continue;
-      const x = Math.max(0, Math.min(1, (r.left - wRect.left) / wRect.width));
-      const y = Math.max(0, Math.min(1, (r.top - wRect.top) / wRect.height));
-      const w = Math.max(0.005, Math.min(1 - x, r.width / wRect.width));
-      const h = Math.max(0.008, Math.min(1 - y, r.height / wRect.height));
-      rects.push({ x, y, w, h });
-    }
-    if (rects.length === 0) {
-      const b = range.getBoundingClientRect();
-      if (b.width > 0 && b.height > 0) {
-        rects.push({
-          x: Math.max(0, Math.min(1, (b.left - wRect.left) / wRect.width)),
-          y: Math.max(0, Math.min(1, (b.top - wRect.top) / wRect.height)),
-          w: Math.max(0.02, Math.min(1, b.width / wRect.width)),
-          h: Math.max(0.015, Math.min(1, b.height / wRect.height)),
-        });
-      }
-    }
-    return { page: pageNumber, text, rects };
-  }, [pageNumber]);
-
-  const getNormalizedPoint = (e: React.MouseEvent): { x: number; y: number } => {
-    const wrapper = wrapperRef.current;
-    if (!wrapper) return { x: 0, y: 0 };
-    const r = wrapper.getBoundingClientRect();
-    return {
-      x: Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width))),
-      y: Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height))),
-    };
-  };
-
-  return (
-    <div className="flex flex-col items-center gap-1">
-      <div
-        ref={wrapperRef}
-        data-testid="pdf-page-surface"
-        data-pdf-page={pageNumber}
-        style={{ width: pageSize.width, height: pageSize.height }}
-        className={cn(
-          "relative shrink-0 select-text overflow-hidden rounded-sm bg-white shadow-sm ring-1 ring-zinc-300/80",
-          cropMode && "cursor-crosshair select-none"
-        )}
-        onMouseDown={(e) => {
-          if (cropMode && e.button === 0) {
-            e.preventDefault();
-            e.stopPropagation();
-            const pt = getNormalizedPoint(e);
-            setCropStart(pt);
-            setCropRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
-          } else if (e.button === 0) {
-            onSetActiveHighlight(null);
-          }
-        }}
-        onMouseMove={(e) => {
-          if (!cropMode || !cropStart) return;
-          e.preventDefault();
-          const pt = getNormalizedPoint(e);
-          setCropRect({
-            x: Math.min(cropStart.x, pt.x),
-            y: Math.min(cropStart.y, pt.y),
-            w: Math.abs(pt.x - cropStart.x),
-            h: Math.abs(pt.y - cropStart.y),
-          });
-        }}
-        onMouseUp={(e) => {
-          if (cropMode && cropStart) {
-            e.preventDefault();
-            e.stopPropagation();
-            const finalRect = cropRect;
-            setCropStart(null);
-            setCropRect(null);
-            if (finalRect && finalRect.w > 0.02 && finalRect.h > 0.02) {
-              onCropComplete(finalRect);
-            }
-            return;
-          }
-          setTimeout(() => {
-            const captured = captureSelectionOnPage();
-            if (captured) onSelectionCaptured(captured);
-          }, 0);
-        }}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          const captured = captureSelectionOnPage();
-          onOpenContextMenu(e.clientX, e.clientY, captured);
-        }}
-      >
-        {/* Rendered PDF Page Canvas */}
-        <canvas
-          ref={canvasRef}
-          className={cn(
-            "block h-full w-full",
-            TINT_CANVAS_CLASS[readingTint]
-          )}
-        />
-
-        {/* Persistent Highlight Overlays */}
-        {showHighlights &&
-          highlights.map((hl) => (
-            <React.Fragment key={hl.id}>
-              {hl.rects.map((r, ri) => (
-                <div
-                  key={`${hl.id}-${ri}`}
-                  data-pdf-highlight={hl.id}
-                  title={hl.text}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSetActiveHighlight(
-                      activeHighlightId === hl.id ? null : hl.id
-                    );
-                  }}
-                  style={{
-                    left: `${r.x * 100}%`,
-                    top: `${r.y * 100}%`,
-                    width: `${r.w * 100}%`,
-                    height: `${r.h * 100}%`,
-                  }}
-                  className={cn(
-                    "absolute z-10 cursor-pointer rounded-[2px] mix-blend-multiply transition-colors",
-                    OVERLAY_BY_COLOR[hl.color]
-                  )}
-                />
-              ))}
-              {activeHighlightId === hl.id && hl.rects[0] && (
-                <div
-                  style={{
-                    left: `${Math.min(72, hl.rects[0].x * 100)}%`,
-                    top: `${Math.max(2, hl.rects[0].y * 100 - 8)}%`,
-                  }}
-                  onClick={(e) => e.stopPropagation()}
-                  className="absolute z-30 flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-1.5 py-0.5 text-[10px] shadow-md"
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onExtractQuote(hl.text);
-                      onSetActiveHighlight(null);
-                    }}
-                    className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-medium text-zinc-800 hover:bg-zinc-100"
-                  >
-                    <Quote className="h-2.5 w-2.5" />
-                    To Note
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Delete PDF highlight"
-                    onClick={() => {
-                      onRemoveHighlight(hl.id);
-                      onSetActiveHighlight(null);
-                    }}
-                    className="rounded p-0.5 text-rose-600 hover:bg-rose-50"
-                  >
-                    <Trash2 className="h-2.5 w-2.5" />
-                  </button>
-                </div>
-              )}
-            </React.Fragment>
-          ))}
-
-        {/* Transparent Selectable Text Layer */}
-        {!cropMode && (
-          <div
-            data-testid="pdf-text-layer"
-            className="absolute inset-0 z-20 overflow-hidden select-text"
-          >
-            {textSpans.map((sp) => (
-              <span
-                key={sp.id}
-                style={{
-                  position: "absolute",
-                  left: `${sp.left}px`,
-                  top: `${sp.top}px`,
-                  fontSize: `${sp.fontSize}px`,
-                  lineHeight: 1,
-                  whiteSpace: "pre",
-                  color: "transparent",
-                  transformOrigin: "0% 0%",
-                  transform: sp.angle ? `rotate(${sp.angle}rad)` : undefined,
-                  cursor: "text",
-                }}
-                className="selection:bg-amber-300/50 selection:text-transparent"
-              >
-                {sp.str}
-              </span>
-            ))}
-          </div>
-        )}
-
-        {/* Rubber-band Crop Overlay */}
-        {cropMode && cropRect && (
-          <div
-            style={{
-              left: `${cropRect.x * 100}%`,
-              top: `${cropRect.y * 100}%`,
-              width: `${cropRect.w * 100}%`,
-              height: `${cropRect.h * 100}%`,
-            }}
-            className="pointer-events-none absolute z-30 border-2 border-rose-500 bg-rose-400/15 shadow-sm"
-          />
-        )}
-
-        {rendering && (
-          <div className="pointer-events-none absolute right-2 top-2 z-30 rounded bg-white/85 p-1 shadow-xs">
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-500" />
-          </div>
-        )}
-      </div>
-
-      {showPageNumber && (
-        <span
-          className={cn(
-            "font-mono text-[10px]",
-            readingTint === "night" ? "text-zinc-400" : "text-zinc-500"
-          )}
-        >
-          Page {pageNumber} of {totalPages}
-        </span>
-      )}
-    </div>
-  );
-}
-
-interface PdfPageContextMenuProps {
-  x: number;
-  y: number;
-  pageNum: number;
-  selection: PendingSelection | null;
-  scrollMode: PdfScrollMode;
-  onClose: () => void;
-  onHighlight: (color: HighlightColor) => void;
-  onExtractQuote: () => void;
-  onStartCrop: () => void;
-  onExtractEmbeddedImages: () => void;
-  onCaptureFullPage: () => void;
-  onToggleContinuous: () => void;
-  onOpenInspector?: () => void;
-  onReplacePdf: () => void;
-}
-
-function PdfPageContextMenu({
-  x,
-  y,
-  pageNum,
-  selection,
-  scrollMode,
-  onClose,
-  onHighlight,
-  onExtractQuote,
-  onStartCrop,
-  onExtractEmbeddedImages,
-  onCaptureFullPage,
-  onToggleContinuous,
-  onOpenInspector,
-  onReplacePdf,
-}: PdfPageContextMenuProps) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState({ left: x, top: y });
-
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const pad = 10;
-    setPos({
-      left: Math.max(pad, Math.min(x, window.innerWidth - rect.width - pad)),
-      top: Math.max(pad, Math.min(y, window.innerHeight - rect.height - pad)),
-    });
-  }, [x, y]);
-
-  useEffect(() => {
-    const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) {
-        onClose();
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("mousedown", onDown, true);
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("mousedown", onDown, true);
-      window.removeEventListener("keydown", onKey, true);
-    };
-  }, [onClose]);
-
-  return createPortal(
-    <div
-      ref={ref}
-      role="menu"
-      aria-label="PDF page context menu"
-      style={{ left: pos.left, top: pos.top }}
-      onContextMenu={(e) => e.preventDefault()}
-      className="fixed z-[160] w-64 rounded-xl border border-zinc-200 bg-white/98 p-1.5 text-zinc-900 shadow-2xl backdrop-blur-md"
-    >
-      {selection && (
-        <>
-          <div className="px-2 py-1">
-            <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-              Highlight selection
-            </p>
-            <div className="flex items-center gap-1.5">
-              {HIGHLIGHT_SWATCHES.map((sw) => (
-                <button
-                  key={sw.color}
-                  type="button"
-                  aria-label={`Context highlight ${sw.label}`}
-                  onClick={() => onHighlight(sw.color)}
-                  className={cn(
-                    "h-5 w-5 rounded-full border transition-transform hover:scale-110",
-                    sw.bg
-                  )}
-                />
-              ))}
-            </div>
-          </div>
-          <button
-            type="button"
-            role="menuitem"
-            onClick={onExtractQuote}
-            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-zinc-800 hover:bg-zinc-100"
-          >
-            <Quote className="h-3.5 w-3.5 text-amber-600" />
-            <span>Extract quote to linked note</span>
-          </button>
-          <div className="my-1 h-px bg-zinc-100" />
-        </>
-      )}
-
-      <p className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-        Extract Image · Page {pageNum}
-      </p>
-      <button
-        type="button"
-        role="menuitem"
-        onClick={onStartCrop}
-        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-zinc-800 hover:bg-zinc-100"
-      >
-        <Crop className="h-3.5 w-3.5 text-rose-600" />
-        <span>Crop figure from page {pageNum} to image</span>
-      </button>
-      <button
-        type="button"
-        role="menuitem"
-        onClick={onExtractEmbeddedImages}
-        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-zinc-800 hover:bg-zinc-100"
-      >
-        <Images className="h-3.5 w-3.5 text-emerald-600" />
-        <span>Extract embedded images (page {pageNum})</span>
-      </button>
-      <button
-        type="button"
-        role="menuitem"
-        onClick={onCaptureFullPage}
-        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-zinc-800 hover:bg-zinc-100"
-      >
-        <ImageIcon className="h-3.5 w-3.5 text-sky-600" />
-        <span>Capture full page {pageNum} as image</span>
-      </button>
-
-      <div className="my-1 h-px bg-zinc-100" />
-
-      <button
-        type="button"
-        role="menuitem"
-        onClick={onToggleContinuous}
-        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-zinc-800 hover:bg-zinc-100"
-      >
-        <BookOpen className="h-3.5 w-3.5 text-zinc-500" />
-        <span>
-          {scrollMode === "continuous"
-            ? "Switch to single-page mode"
-            : "Switch to infinite vertical scroll"}
-        </span>
-      </button>
-      {onOpenInspector && (
-        <button
-          type="button"
-          role="menuitem"
-          onClick={onOpenInspector}
-          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-zinc-800 hover:bg-zinc-100"
-        >
-          <Maximize2 className="h-3.5 w-3.5 text-zinc-500" />
-          <span>Open in full PDF reader</span>
-        </button>
-      )}
-      <button
-        type="button"
-        role="menuitem"
-        onClick={onReplacePdf}
-        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-zinc-800 hover:bg-zinc-100"
-      >
-        <FileUp className="h-3.5 w-3.5 text-zinc-500" />
-        <span>Upload / replace PDF…</span>
-      </button>
-    </div>,
-    document.body
-  );
-}

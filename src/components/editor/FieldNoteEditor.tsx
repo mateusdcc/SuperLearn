@@ -1,11 +1,33 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useEditor, EditorContent } from "@tiptap/react";
+import { MarkdownChecklist } from "@/lib/tiptapMarkdownChecklist";
+import { VaultMentionExtension } from "@/lib/tiptapVaultMention";
+import {
+  collectVaultMentionCandidates,
+  detectMentionTriggerInEditor,
+  filterVaultMentionCandidates,
+  navigateToVaultMention,
+  type MentionTriggerMatch,
+  type VaultMentionCandidate,
+} from "@/lib/vaultMentions";
+import {
+  SUBGOALS_AGGREGATOR_KIND,
+  getNoteAggregators,
+  getNoteBrokenAggregators,
+  getVaultCanvasDestinationOptions,
+  resolveAggregatorDestination,
+} from "@/lib/aggregators";
+import { markdownTasksToHtml, normalizeMarkdownChecklists } from "@/lib/noteSubgoals";
+import { kernel } from "@/kernel";
+import { DOMParser as ProseMirrorDOMParser } from "@tiptap/pm/model";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEditor, EditorContent, type Editor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Placeholder from "@tiptap/extension-placeholder";
 import Highlight from "@tiptap/extension-highlight";
 import TaskList from "@tiptap/extension-task-list";
 import TaskItem from "@tiptap/extension-task-item";
 import {
+  AlertTriangle,
+  AtSign,
   Bold,
   CheckSquare,
   ChevronsRight,
@@ -21,12 +43,15 @@ import {
   MoreHorizontal,
   Palette,
   Quote,
+  Target,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { CardColor, FieldNote } from "@/types/investigation";
 import { useInvestigationStore } from "@/store/useInvestigationStore";
 import { VaultImageExtension } from "@/lib/tiptapVaultImage";
+import { NodeHiddenMetadataRow } from "@/components/research/NodeHiddenMetadataRow";
+import { VaultMentionMenu } from "./VaultMentionMenu";
 import {
   extractImageFilesFromDataTransfer,
   ingestImageBlobToVault,
@@ -51,7 +76,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/primitives";
-import { cn } from "@/lib/utils";
+import { cn, escapeHtml } from "@/lib/utils";
 
 interface FieldNoteEditorProps {
   note: FieldNote;
@@ -71,6 +96,27 @@ export function FieldNoteEditor({
   note,
   onCollapse,
 }: FieldNoteEditorProps) {
+  const session = useInvestigationStore((s) => s.getActiveSession());
+  const cases = useInvestigationStore((s) => s.cases);
+  const sessions = useInvestigationStore((s) => s.sessions);
+  const activeCaseId = useInvestigationStore((s) => s.activeCaseId);
+  const activeArchiveId = useInvestigationStore((s) => s.activeArchiveId);
+  const configureNoteAggregator = useInvestigationStore(
+    (s) => s.configureNoteAggregator
+  );
+  const noteAggregators = useMemo(() => getNoteAggregators(note), [note]);
+  const brokenAggregators = useMemo(
+    () => getNoteBrokenAggregators(note, activeCaseId, cases, sessions),
+    [note, activeCaseId, cases, sessions]
+  );
+  const destinationOptions = useMemo(
+    () =>
+      noteAggregators.length > 0
+        ? getVaultCanvasDestinationOptions(note.id, activeCaseId, cases, sessions)
+        : [],
+    [noteAggregators.length, note.id, activeCaseId, cases, sessions]
+  );
+  const registeredAggregators = kernel.aggregators.list();
   const sources = useInvestigationStore((s) => s.getActiveSession().sources);
   const subgoals = useInvestigationStore((s) => s.getActiveSession().subgoals);
   const noteColor = useInvestigationStore(
@@ -84,10 +130,48 @@ export function FieldNoteEditor({
   const deleteFieldNote = useInvestigationStore((s) => s.deleteFieldNote);
   const setSelectedItem = useInvestigationStore((s) => s.setSelectedItem);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const infoSectionRef = useRef<HTMLDivElement>(null);
 
   const [showInfo, setShowInfo] = useState(
-    () => appSettings.showNoteInfoByDefault
+    () => appSettings.showNoteInfoByDefault || noteAggregators.length > 0
   );
+  const [mentionState, setMentionState] = useState<MentionTriggerMatch | null>(null);
+  const [mentionIdx, setMentionIdx] = useState(0);
+
+  const mentionCandidates = useMemo(
+    () =>
+      collectVaultMentionCandidates(
+        cases,
+        sessions,
+        activeCaseId,
+        activeArchiveId,
+        note.id
+      ),
+    [cases, sessions, activeCaseId, activeArchiveId, note.id]
+  );
+
+  const filteredMentions = useMemo(
+    () =>
+      mentionState
+        ? filterVaultMentionCandidates(mentionCandidates, mentionState.query, 12)
+        : [],
+    [mentionCandidates, mentionState]
+  );
+
+  const mentionStateRef = useRef(mentionState);
+  mentionStateRef.current = mentionState;
+  const filteredMentionsRef = useRef(filteredMentions);
+  filteredMentionsRef.current = filteredMentions;
+  const mentionIdxRef = useRef(mentionIdx);
+  mentionIdxRef.current = mentionIdx;
+  const insertMentionRef = useRef<(cand: VaultMentionCandidate) => void>(() => {});
+  useEffect(() => {
+    const openInfo = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === note.id) setShowInfo(true);
+    };
+    window.addEventListener("superlearn:note-info", openInfo);
+    return () => window.removeEventListener("superlearn:note-info", openInfo);
+  }, [note.id]);
   // Local draft title so typing NEVER triggers full canvas/store re-renders per keystroke!
   const [titleDraft, setTitleDraft] = useState(note.title);
   const [wordCount, setWordCount] = useState(
@@ -146,24 +230,76 @@ export function FieldNoteEditor({
   const vaultPathRef = useRef<string | null>(activeVaultPath);
   vaultPathRef.current = activeVaultPath;
 
-  const editor = useEditor(
+  const detectMentionTrigger = useCallback((ed: Editor) => {
+    const match = detectMentionTriggerInEditor(ed);
+    if (!match) {
+      setMentionState(null);
+      return;
+    }
+    setMentionState(match);
+    setMentionIdx(0);
+  }, []);
+
+  const editor: Editor | null = useEditor(
     {
       extensions: [
         StarterKit,
         Highlight,
         TaskList,
-        TaskItem.configure({ nested: true }),
+        TaskItem.configure({
+          nested: true,
+          HTMLAttributes: { "data-type": "taskItem" },
+        }),
+        MarkdownChecklist,
+        VaultMentionExtension,
         VaultImageExtension,
         Placeholder.configure({
           placeholder:
-            "Write your synthesis, proofs, and counterexamples in your own words...",
+            "Write your synthesis, proofs, and counterexamples... Type @ to mention anything in your vault.",
         }),
       ],
-      content: note.html,
+      content: normalizeMarkdownChecklists(note.html),
       editorProps: {
-        handlePaste: (_view, event) => {
+        handleKeyDown: (_view, event) => {
+          const ms = mentionStateRef.current;
+          const list = filteredMentionsRef.current;
+          if (!ms) return false;
+          if (event.key === "Escape") {
+            event.preventDefault();
+            setMentionState(null);
+            return true;
+          }
+          if (list.length === 0) return false;
+          if (event.key === "ArrowDown") {
+            event.preventDefault();
+            setMentionIdx((i) => (i + 1) % list.length);
+            return true;
+          }
+          if (event.key === "ArrowUp") {
+            event.preventDefault();
+            setMentionIdx((i) => (i - 1 + list.length) % list.length);
+            return true;
+          }
+          if (event.key === "Enter" || event.key === "Tab") {
+            event.preventDefault();
+            const chosen = list[mentionIdxRef.current] || list[0];
+            if (chosen) insertMentionRef.current(chosen);
+            return true;
+          }
+          return false;
+        },
+        handlePaste: (_view, event): boolean => {
           const files = extractImageFilesFromDataTransfer(event.clipboardData);
-          if (files.length === 0) return false;
+          if (files.length === 0) {
+            const taskHtml = markdownTasksToHtml(event.clipboardData?.getData("text/plain") ?? "", escapeHtml);
+            if (!taskHtml) return false;
+            event.preventDefault();
+            const container = document.createElement("div");
+            container.innerHTML = taskHtml;
+            const content = ProseMirrorDOMParser.fromSchema(_view.state.schema).parseSlice(container);
+            _view.dispatch(_view.state.tr.replaceSelection(content).scrollIntoView());
+            return true;
+          }
           event.preventDefault();
           void (async () => {
             for (const file of files) {
@@ -196,6 +332,10 @@ export function FieldNoteEditor({
       },
       onUpdate: ({ editor: ed }) => {
         scheduleCommit({ html: ed.getHTML() });
+        detectMentionTrigger(ed);
+      },
+      onSelectionUpdate: ({ editor: ed }) => {
+        detectMentionTrigger(ed);
       },
       onBlur: () => {
         flushPendingChanges();
@@ -205,6 +345,59 @@ export function FieldNoteEditor({
     },
     []
   );
+
+  const insertMention = useCallback(
+    (cand: VaultMentionCandidate) => {
+      if (!editor) return;
+      const ms = mentionStateRef.current;
+      const chain = editor.chain().focus();
+      if (ms) {
+        chain.deleteRange({ from: ms.from, to: ms.to });
+      }
+      chain
+        .insertContent([
+          {
+            type: "vaultMention",
+            attrs: {
+              id: cand.id,
+              label: cand.title,
+              kind: cand.kind,
+              caseId: cand.caseId,
+            },
+          },
+          { type: "text", text: " " },
+        ])
+        .run();
+      setMentionState(null);
+      flushPendingChanges();
+    },
+    [editor, flushPendingChanges]
+  );
+  insertMentionRef.current = insertMention;
+
+  const handleMentionClickInEditor = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = (e.target as HTMLElement | null)?.closest(
+      "[data-vault-mention], [data-archive-mention]"
+    ) as HTMLElement | null;
+    if (!target) return;
+    const id =
+      target.getAttribute("data-vault-mention") ||
+      target.getAttribute("data-archive-mention") ||
+      "";
+    const kind = target.getAttribute("data-mention-kind");
+    const caseId = target.getAttribute("data-mention-case-id");
+    const label = target.getAttribute("data-mention-label");
+    flushPendingChanges();
+    navigateToVaultMention({ id, kind, caseId, label });
+  };
+
+  useEffect(() => {
+    if (!editor || pendingPatchRef.current?.html) return;
+    const normalized = normalizeMarkdownChecklists(note.html);
+    if (editor.getHTML() !== normalized) {
+      editor.commands.setContent(normalized, { emitUpdate: false });
+    }
+  }, [editor, note.html]);
 
   const handleInsertImageFiles = async (files: FileList | null) => {
     if (!files || files.length === 0 || !editor) return;
@@ -360,6 +553,45 @@ export function FieldNoteEditor({
 
       {/* Generous Heptabase-style document canvas */}
       <div className="flex-1 overflow-y-auto px-6 py-5">
+        {brokenAggregators.length > 0 && (
+          <div
+            data-testid="note-broken-aggregator-banner"
+            role="alert"
+            className="mb-3 flex items-start justify-between gap-2 rounded-xl border border-red-200 bg-red-50/90 px-3 py-2 text-xs text-red-900"
+          >
+            <div className="flex min-w-0 items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
+              <div className="min-w-0">
+                <p className="font-semibold text-red-900">
+                  Aggregator destination broken
+                </p>
+                <p className="mt-0.5 text-[11px] text-red-800">
+                  {brokenAggregators
+                    .map(
+                      (b) =>
+                        `${b.extensionLabel} target "${b.lastKnownTitle}" was deleted or removed.`
+                    )
+                    .join(" ")}
+                </p>
+              </div>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setShowInfo(true);
+                requestAnimationFrame(() =>
+                  infoSectionRef.current?.scrollIntoView({ behavior: "smooth" })
+                );
+              }}
+              className="h-6 shrink-0 border-red-300 bg-white px-2 text-[10.5px] text-red-800 hover:bg-red-100"
+            >
+              Fix destination
+            </Button>
+          </div>
+        )}
+
         <textarea
           rows={1}
           value={titleDraft}
@@ -443,7 +675,30 @@ export function FieldNoteEditor({
             >
               <ImagePlus className="h-3.5 w-3.5" />
             </ToolIcon>
+            <div className="mx-1 h-4 w-px bg-zinc-200" />
+            <button
+              type="button"
+              onClick={() => {
+                editor.chain().focus().insertContent("@").run();
+              }}
+              title="Mention any canvas, note, source, PDF, or card in vault (@)"
+              className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50"
+            >
+              <AtSign className="h-3.5 w-3.5" />
+              Mention
+            </button>
           </div>
+        )}
+
+        {mentionState && (
+          <VaultMentionMenu
+            query={mentionState.query}
+            candidates={filteredMentions}
+            activeIdx={mentionIdx}
+            onHoverIdx={setMentionIdx}
+            onSelect={insertMention}
+            testId="note-vault-mention-menu"
+          />
         )}
 
         <input
@@ -458,6 +713,7 @@ export function FieldNoteEditor({
         <ContextMenu>
           <ContextMenuTrigger asChild>
             <div
+              onClick={handleMentionClickInEditor}
               className={cn("tiptap-editor min-h-[220px]", editorFontClass)}
               style={{
                 fontSize: `${appSettings.editorFontSize}px`,
@@ -512,13 +768,198 @@ export function FieldNoteEditor({
 
         {/* Collapsible Heptabase-style Info / Metadata section */}
         {showInfo && (
-          <div className="mt-8 border-t border-zinc-100 pt-5">
+          <div ref={infoSectionRef} className="mt-8 border-t border-zinc-100 pt-5">
             <div className="mb-3 flex items-center gap-1.5 text-xs font-medium text-zinc-500">
               <Info className="h-3.5 w-3.5" />
               <span>Info</span>
             </div>
 
             <div className="space-y-3 text-xs">
+              <NodeHiddenMetadataRow nodeId={note.id} />
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={session.cardLayouts[note.id]?.hideStackOutput ?? false}
+                  onChange={(event) => useInvestigationStore.getState().setStackOutputHidden(note.id, event.target.checked)} />
+                Hide output
+              </label>
+
+              {/* Extensible Canvas Aggregators Section */}
+              {registeredAggregators.length > 0 && (
+                <div className="space-y-2 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-zinc-700">
+                      <Target className="h-3 w-3 text-zinc-500" />
+                      Canvas Aggregators
+                    </span>
+                    <span className="font-mono text-[9.5px] text-zinc-400">
+                      UID-linked
+                    </span>
+                  </div>
+
+                  {registeredAggregators.map((ext) => {
+                    const attachment = noteAggregators.find(
+                      (a) => a.kind === ext.id
+                    );
+                    const resolved = attachment
+                      ? resolveAggregatorDestination(
+                          attachment,
+                          note.id,
+                          activeCaseId,
+                          cases,
+                          sessions
+                        )
+                      : null;
+                    const isBroken = resolved?.status === "broken";
+                    const selectValue = !attachment
+                      ? "current"
+                      : attachment.targetCanvasUid
+                      ? attachment.targetCanvasUid
+                      : attachment.options?.legacyRootTarget
+                      ? activeCaseId
+                      : "current";
+                    const nearbyOpts = destinationOptions.filter(
+                      (o) => o.group === "nearby"
+                    );
+                    const vaultOpts = destinationOptions.filter(
+                      (o) => o.group === "vault"
+                    );
+                    const isSubgoals = ext.id === SUBGOALS_AGGREGATOR_KIND;
+
+                    return (
+                      <div
+                        key={ext.id}
+                        className={cn(
+                          "space-y-2 rounded-lg border bg-white p-2",
+                          isBroken ? "border-red-300 bg-red-50/40" : "border-zinc-200/80"
+                        )}
+                      >
+                        <label className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-2 font-medium text-zinc-800">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(attachment)}
+                              onChange={(event) =>
+                                configureNoteAggregator(
+                                  note.id,
+                                  ext.id,
+                                  event.target.checked
+                                    ? { options: { ...(ext.defaultOptions || {}) } }
+                                    : undefined
+                                )
+                              }
+                            />
+                            {ext.label}
+                          </span>
+                          {attachment && (
+                            <span className="font-mono text-[9.5px] text-zinc-400">
+                              {ext.countItems(note, attachment)} items
+                            </span>
+                          )}
+                        </label>
+
+                        {attachment && (
+                          <div className="space-y-1.5 pl-5">
+                            <label className="flex flex-col gap-1 text-[11px] text-zinc-600">
+                              <span>
+                                {isSubgoals
+                                  ? "Subgoal destination"
+                                  : `${ext.shortLabel} destination`}
+                              </span>
+                              <select
+                                aria-label={
+                                  isSubgoals
+                                    ? "Subgoal destination"
+                                    : `${ext.shortLabel} destination`
+                                }
+                                className={cn(
+                                  "min-w-0 rounded-md border bg-white px-2 py-1 text-xs text-zinc-900 focus:outline-none",
+                                  isBroken
+                                    ? "border-red-400 bg-red-50 text-red-900"
+                                    : "border-zinc-200"
+                                )}
+                                value={selectValue}
+                                onChange={(event) => {
+                                  const val = event.target.value;
+                                  configureNoteAggregator(note.id, ext.id, {
+                                    targetCanvasUid:
+                                      val === "current" ? undefined : val,
+                                    options: {
+                                      ...(attachment.options || {}),
+                                      legacyRootTarget: undefined,
+                                    },
+                                  });
+                                }}
+                              >
+                                <option value="current">Current canvas</option>
+                                {nearbyOpts.length > 0 && (
+                                  <optgroup label="Nearby canvases">
+                                    {nearbyOpts.map((opt) => (
+                                      <option
+                                        key={opt.canvasUid}
+                                        value={opt.canvasUid}
+                                      >
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                )}
+                                {vaultOpts.length > 0 && (
+                                  <optgroup label="All vault canvases">
+                                    {vaultOpts.map((opt) => (
+                                      <option
+                                        key={opt.canvasUid}
+                                        value={opt.canvasUid}
+                                      >
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                )}
+                                {isBroken && resolved.status === "broken" && (
+                                  <option value={resolved.missingCanvasUid}>
+                                    ⚠ Missing: {resolved.lastKnownTitle}
+                                  </option>
+                                )}
+                              </select>
+                            </label>
+
+                            {isBroken && resolved.status === "broken" && (
+                              <p
+                                data-testid="aggregator-broken-status"
+                                className="flex items-center gap-1 text-[10.5px] font-medium text-red-700"
+                              >
+                                <AlertTriangle className="h-3 w-3 shrink-0" />
+                                Destination &ldquo;{resolved.lastKnownTitle}&rdquo; was
+                                deleted. Pick another canvas above.
+                              </p>
+                            )}
+
+                            {isSubgoals && (
+                              <label className="flex items-center gap-2 text-[11px] text-zinc-600">
+                                <input
+                                  type="checkbox"
+                                  checked={attachment.options?.collapsible !== false}
+                                  onChange={(event) =>
+                                    configureNoteAggregator(note.id, ext.id, {
+                                      targetCanvasUid: attachment.targetCanvasUid,
+                                      targetLastKnownTitle:
+                                        attachment.targetLastKnownTitle,
+                                      options: {
+                                        ...(attachment.options || {}),
+                                        collapsible: event.target.checked,
+                                      },
+                                    })
+                                  }
+                                />
+                                Collapsible subgoals
+                              </label>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
               {/* Note Color Metadata */}
               <div className="flex items-center gap-3">
                 <span className="inline-flex w-24 shrink-0 items-center gap-1.5 text-zinc-400">

@@ -1,3 +1,6 @@
+import { getLiteratureArticle, searchLiterature } from "@/services/literatureSearch";
+import { getCardOwnerArchiveId, getVisibleCardIdSet } from "@/lib/archiveUtils";
+import { runCommandAction } from "@/lib/commandActions";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
@@ -32,23 +35,22 @@ import {
   searchAcrossCanvasPdfs,
   type PdfSearchMatch,
 } from "@/lib/pdfAssets";
-import type { OmnibarSearchTab, SentenceMatchItem } from "@/types/investigation";
+import type { ClippedArticle, OmnibarSearchTab, SentenceMatchItem } from "@/types/investigation";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { kernel } from "@/kernel";
+import { bootstrapSuperLearnKernel } from "@/plugins";
 import { cn } from "@/lib/utils";
+
+bootstrapSuperLearnKernel();
 
 interface ResearchOmnibarProps {
   onCardSpawned?: (cardId: string) => void;
   getDefaultSpawnPos?: () => { x: number; y: number };
 }
 
-const FILTER_TABS: { id: OmnibarSearchTab; label: string }[] = [
-  { id: "wikipedia", label: "Wikipedia" },
-  { id: "sentences", label: "In Sentence" },
-  { id: "pdfs", label: "PDFs in here" },
-  { id: "arxiv", label: "arXiv" },
-  { id: "web", label: "Web" },
-  { id: "all", label: "All" },
-];
+const FILTER_TABS: { id: OmnibarSearchTab; label: string }[] = kernel.search
+  .listTabs()
+  .map((t) => ({ id: t.id, label: t.label }));
 
 const QUICK_SENTENCE_TERMS = [
   "anhedonia",
@@ -116,7 +118,6 @@ function ResearchOmnibarBody({
   );
   const selectedCanvasIds = useInvestigationStore((s) => s.selectedCanvasIds);
   const appSettings = useInvestigationStore((s) => s.appSettings);
-  const setSettingsOpen = useInvestigationStore((s) => s.setSettingsOpen);
   const updatePdfNode = useInvestigationStore((s) => s.updatePdfNode);
   const extractPdfQuoteToNote = useInvestigationStore(
     (s) => s.extractPdfQuoteToNote
@@ -124,10 +125,16 @@ function ResearchOmnibarBody({
   const setSelectedItem = useInvestigationStore((s) => s.setSelectedItem);
   const setRightPanelOpen = useInvestigationStore((s) => s.setRightPanelOpen);
 
-  const canvasPdfs = useMemo(
-    () => (session.pdfs || []).filter((p) => Boolean(p.src)),
-    [session.pdfs]
-  );
+  const archiveId = useInvestigationStore((s) => s.activeArchiveId);
+  const canvasPdfs = useMemo(() => {
+    const visible = getVisibleCardIdSet(session, archiveId);
+    const stacks = new Map(session.archives.filter((archive) => archive.stack).map((archive) => [archive.id, archive]));
+    for (const id of visible) {
+      const stack = stacks.get(id);
+      stack?.memberIds.filter((memberId) => memberId !== stack.stack?.originalId).forEach((memberId) => visible.add(memberId));
+    }
+    return session.pdfs.filter((pdf) => pdf.src && visible.has(pdf.id));
+  }, [archiveId, session]);
   const [excludedPdfIds, setExcludedPdfIds] = useState<string[]>([]);
   const [pdfSourcesExpanded, setPdfSourcesExpanded] = useState(true);
   const [selectedPdfMatchIds, setSelectedPdfMatchIds] = useState<string[]>([]);
@@ -150,6 +157,7 @@ function ResearchOmnibarBody({
   const enabledProviders = appSettings.searchEnabledProviders || {
     wikipedia: true,
     arxiv: true,
+    literature: true,
     web: true,
   };
   const sentenceSources = appSettings.sentenceSearchSources || {
@@ -160,6 +168,7 @@ function ResearchOmnibarBody({
   const visibleTabs = useMemo(() => {
     const tabs = FILTER_TABS.filter((t) => {
       if (t.id === "wikipedia") return enabledProviders.wikipedia !== false;
+      if (t.id === "literature") return enabledProviders.literature !== false;
       if (t.id === "arxiv") return enabledProviders.arxiv !== false;
       if (t.id === "web") return enabledProviders.web !== false;
       if (t.id === "sentences") {
@@ -173,6 +182,7 @@ function ResearchOmnibarBody({
         return (
           enabledProviders.wikipedia !== false ||
           enabledProviders.arxiv !== false ||
+          enabledProviders.literature !== false ||
           enabledProviders.web !== false
         );
       }
@@ -244,7 +254,7 @@ function ResearchOmnibarBody({
   const isPdfSearchMode = filter === "pdfs";
 
   const wikiLangKey = wikiLanguages.join(",");
-  const providersKey = `${enabledProviders.wikipedia}-${enabledProviders.arxiv}-${enabledProviders.web}`;
+  const providersKey = `${enabledProviders.wikipedia}-${enabledProviders.arxiv}-${enabledProviders.web}-${enabledProviders.literature}`;
   const sentenceSourcesKey = `${sentenceSources.wikipedia}-${sentenceSources.hackerNews}-${sentenceSources.reddit}`;
   const selectedPdfKey = Array.from(selectedPdfIdSet).sort().join(",");
 
@@ -257,16 +267,25 @@ function ResearchOmnibarBody({
       appSettings.searchMaxResults,
       providersKey,
     ],
-    queryFn: () =>
-      searchWebSources(
+    queryFn: async () => {
+      const limit = appSettings.searchMaxResults;
+      if (filter === "literature") return searchLiterature(debouncedQuery, limit);
+      const web = searchWebSources(
         debouncedQuery,
         filter === "sentences" || filter === "pdfs" ? "all" : filter,
-        {
-          wikipediaLanguages: wikiLanguages,
-          maxResults: appSettings.searchMaxResults,
-          enabledProviders,
-        }
-      ),
+        { wikipediaLanguages: wikiLanguages, maxResults: limit, enabledProviders }
+      );
+      if (filter !== "all" || enabledProviders.literature === false) return web;
+      const [webResults, papers] = await Promise.allSettled([web, searchLiterature(debouncedQuery, limit)]);
+      const pages = webResults.status === "fulfilled" ? webResults.value : [];
+      const publications = papers.status === "fulfilled" ? papers.value : [];
+      const merged = [];
+      for (let index = 0; index < Math.max(pages.length, publications.length) && merged.length < limit; index++) {
+        if (pages[index]) merged.push(pages[index]);
+        if (publications[index]) merged.push(publications[index]);
+      }
+      return merged.slice(0, limit);
+    },
     enabled:
       open &&
       !isSentenceMode &&
@@ -309,8 +328,8 @@ function ResearchOmnibarBody({
   });
 
   const appendMutation = useMutation({
-    mutationFn: async (params: { url: string; keepOpen?: boolean }) => {
-      const article = await fetchUrlArticle(params.url);
+    mutationFn: async (params: { url: string; keepOpen?: boolean; clipped?: ClippedArticle }) => {
+      const article = params.clipped ?? await fetchUrlArticle(params.url);
       return { article, keepOpen: params.keepOpen };
     },
     onSuccess: ({ article, keepOpen }) => {
@@ -344,19 +363,25 @@ function ResearchOmnibarBody({
   const pdfResults = pdfSearchQuery.data || [];
 
   const jumpToPdfMatch = (match: PdfSearchMatch) => {
-    // If this PDF lives inside an archive folder, open that archive first
-    const ownerArchive = (session.archives || []).find((a) =>
-      a.memberIds.includes(match.pdfId)
-    );
+    const state = useInvestigationStore.getState();
+    let focusId = match.pdfId;
+    let ownerId = getCardOwnerArchiveId(focusId, session.archives);
+    const seen = new Set<string>();
+    while (ownerId && !seen.has(ownerId) && session.archives.some((archive) => archive.id === ownerId && archive.stack)) {
+      seen.add(ownerId);
+      state.setStackMember(ownerId, focusId);
+      focusId = ownerId;
+      ownerId = getCardOwnerArchiveId(ownerId, session.archives);
+    }
     navigateWorkspace(
-      { archiveId: ownerArchive ? ownerArchive.id : null, mode: "canvas" },
+      { archiveId: ownerId, mode: "canvas" },
       () => {
         updatePdfNode(match.pdfId, { currentPage: match.page });
         setSelectedItem({ type: "pdf", id: match.pdfId });
         setRightPanelOpen(true);
         window.dispatchEvent(
           new CustomEvent("superlearn:focus-node", {
-            detail: { nodeId: match.pdfId },
+            detail: { nodeId: focusId },
           })
         );
       }
@@ -502,6 +527,7 @@ function ResearchOmnibarBody({
       if (results[activeIdx]) {
         appendMutation.mutate({
           url: results[activeIdx].url,
+          clipped: getLiteratureArticle(results[activeIdx]),
           keepOpen: e.shiftKey,
         });
       } else if (input.trim().length >= 2) {
@@ -587,28 +613,7 @@ function ResearchOmnibarBody({
               </button>
             ))}
           </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            {(filter === "wikipedia" || filter === "all" || filter === "sentences") && (
-              <button
-                type="button"
-                title="Configure Wikipedia languages & search settings"
-                onClick={() => {
-                  setOpen(false);
-                  setSettingsOpen(true);
-                  window.dispatchEvent(
-                    new CustomEvent("superlearn:settings-section", {
-                      detail: "search",
-                    })
-                  );
-                }}
-                className="inline-flex items-center gap-1 rounded border border-zinc-200 bg-white px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase text-zinc-600 transition-colors hover:border-zinc-400 hover:text-zinc-950"
-              >
-                <Globe className="h-2.5 w-2.5 text-zinc-400" />
-                {wikiLanguages.slice(0, 3).join("·")}
-                {wikiLanguages.length > 3 ? `+${wikiLanguages.length - 3}` : ""}
-                <Settings className="h-2.5 w-2.5 text-zinc-400" />
-              </button>
-            )}
+          <div className="flex shrink-0 flex-col items-end gap-1.5">
             {isPdfSearchMode && canvasPdfs.length > 0 && (
               <button
                 type="button"
@@ -634,6 +639,20 @@ function ResearchOmnibarBody({
                 ? "↵ jump to page · click to pin"
                 : "↵ append · ⇧↵ keep open"}
             </span>
+            {(filter === "wikipedia" || filter === "all" || filter === "sentences") && (
+              <button
+                type="button"
+                title="Configure Wikipedia languages & search settings"
+                onClick={() => runCommandAction("openSearchSettings")}
+                className="inline-flex items-center gap-1 rounded border border-zinc-200 bg-white px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase text-zinc-600 transition-colors hover:border-zinc-400 hover:text-zinc-950"
+              >
+                <Globe className="h-2.5 w-2.5 text-zinc-400" />
+                {wikiLanguages.slice(0, 3).join("·")}
+                {wikiLanguages.length > 3 ? `+${wikiLanguages.length - 3}` : ""}
+                <Settings className="h-2.5 w-2.5 text-zinc-400" />
+              </button>
+            )}
+
           </div>
         </div>
 
@@ -1110,6 +1129,10 @@ function ResearchOmnibarBody({
                 </button>
               ))}
             </div>
+          ) : searchQuery.isError ? (
+            <p role="alert" className="py-8 text-center text-xs text-muted-foreground">
+              {searchQuery.error.message}
+            </p>
           ) : results.length === 0 && !searchQuery.isFetching ? (
             <p className="py-8 text-center text-xs text-muted-foreground">
               No matches. Press Tab to switch source or paste a direct URL.
@@ -1124,7 +1147,7 @@ function ResearchOmnibarBody({
                     type="button"
                     onMouseEnter={() => setActiveIdx(idx)}
                     onClick={() =>
-                      appendMutation.mutate({ url: item.url, keepOpen: false })
+                      appendMutation.mutate({ url: item.url, clipped: getLiteratureArticle(item), keepOpen: false })
                     }
                     className={cn(
                       "flex w-full items-start justify-between gap-3 rounded-lg px-3 py-2 text-left transition-colors",

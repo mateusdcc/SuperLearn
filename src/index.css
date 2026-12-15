@@ -122,13 +122,72 @@
 .tiptap-editor .ProseMirror ul[data-type="taskList"] {
   list-style: none;
   padding-left: 0;
+  margin: 0.45rem 0;
 }
 
-.tiptap-editor .ProseMirror ul[data-type="taskList"] li {
+.tiptap-editor .ProseMirror ul[data-type="taskList"] > li,
+.tiptap-editor .ProseMirror li[data-type="taskItem"],
+.tiptap-editor .ProseMirror li[data-checked] {
   display: flex;
   align-items: flex-start;
   gap: 0.5rem;
   margin: 0.3rem 0;
+  list-style: none;
+}
+
+.tiptap-editor .ProseMirror ul[data-type="taskList"] > li > label,
+.tiptap-editor .ProseMirror li[data-type="taskItem"] > label,
+.tiptap-editor .ProseMirror li[data-checked] > label {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  height: 1.5em;
+  height: 1lh;
+  cursor: pointer;
+}
+
+.tiptap-editor .ProseMirror ul[data-type="taskList"] > li > label input[type="checkbox"],
+.tiptap-editor .ProseMirror li[data-type="taskItem"] > label input[type="checkbox"],
+.tiptap-editor .ProseMirror li[data-checked] > label input[type="checkbox"] {
+  margin: 0;
+  width: 0.95rem;
+  height: 0.95rem;
+  border-radius: 0.25rem;
+  accent-color: #18181b;
+  cursor: pointer;
+}
+
+.tiptap-editor .ProseMirror ul[data-type="taskList"] > li > div,
+.tiptap-editor .ProseMirror li[data-type="taskItem"] > div,
+.tiptap-editor .ProseMirror li[data-checked] > div {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tiptap-editor .ProseMirror ul[data-type="taskList"] > li > div > p,
+.tiptap-editor .ProseMirror li[data-type="taskItem"] > div > p,
+.tiptap-editor .ProseMirror li[data-checked] > div > p {
+  margin-top: 0;
+  margin-bottom: 0.2rem;
+}
+
+.tiptap-editor .ProseMirror ul[data-type="taskList"] > li > div > p:last-child,
+.tiptap-editor .ProseMirror li[data-type="taskItem"] > div > p:last-child,
+.tiptap-editor .ProseMirror li[data-checked] > div > p:last-child {
+  margin-bottom: 0;
+}
+
+.tiptap-editor .ProseMirror li[data-checked="true"] > div > p:first-child {
+  text-decoration: line-through;
+  color: #71717a;
+}
+
+.tiptap-editor .ProseMirror li[data-type="taskItem"] ul[data-type="taskList"],
+.tiptap-editor .ProseMirror li[data-checked] ul[data-type="taskList"] {
+  padding-left: 0.9rem;
+  margin-top: 0.25rem;
 }
 
 .tiptap-editor .ProseMirror blockquote {
@@ -247,4 +306,111 @@
 
 textarea {
   resize: none;
+}
+
+.stack-card-depth {
+  position: absolute;
+  inset: 9px 11px 10px 19px;
+  border: 1px solid #dedee3;
+  border-radius: 9px;
+  background: #f7f7f9;
+  box-shadow: 3px 3px 0 -1px #e9e9ed, 6px 6px 0 -3px #e3e3e8;
+}
+
+.react-flow__node.stack-member > div > .react-flow__handle,
+.react-flow__node.stack-member > div > .react-flow__resize-control {
+  display: none;
+}
+
+.note-checklist-preview ul[data-type="taskList"] {
+  padding-left: 0;
+  list-style: none;
+}
+
+.note-checklist-preview li[data-type="taskItem"],
+.note-checklist-preview li[data-checked] {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.35rem;
+  list-style: none;
+}
+
+.note-checklist-preview li[data-type="taskItem"] > label,
+.note-checklist-preview li[data-checked] > label {
+  pointer-events: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 1.5em;
+  height: 1lh;
+}
+
+.note-checklist-preview li[data-type="taskItem"] > div,
+.note-checklist-preview li[data-checked] > div {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.note-checklist-preview li[data-type="taskItem"] > div > p,
+.note-checklist-preview li[data-checked] > div > p {
+  margin: 0;
+}
+
+.note-checklist-preview li[data-type="taskItem"]:not(:has(> label))::before,
+.note-checklist-preview li[data-checked]:not(:has(> label))::before {
+  content: "☐";
+  flex: none;
+}
+
+.note-checklist-preview li[data-checked="true"]:not(:has(> label))::before {
+  content: "☑";
+}
+
+.note-checklist-preview li[data-checked="true"] > div > p:first-child,
+.note-checklist-preview li[data-checked="true"] > p:first-child {
+  text-decoration: line-through;
+  color: #71717a;
+}
+
+.ai-canvas-card {
+  border: 2px solid transparent;
+  background: linear-gradient(var(--ai-card-bg, #fff), var(--ai-card-bg, #fff)) padding-box,
+    linear-gradient(125deg, #f3bbd7, #e9c9a9 23%, #b8e7d7 49%, #b7d8f4 72%, #d7c4ef 94%) border-box;
+}
+
+/* Hidden canvas nodes (visible only while holding Command / ⌘) */
+.react-flow__node[data-hidden-node="true"] {
+  opacity: 0.64;
+  transition: opacity 120ms ease;
+}
+
+.react-flow__node[data-hidden-node="true"] > div {
+  outline: 2px dashed #71717a;
+  outline-offset: 2px;
+}
+
+.react-flow__node[data-hidden-node="true"]::after {
+  content: "HIDDEN";
+  position: absolute;
+  top: -10px;
+  right: 8px;
+  z-index: 30;
+  pointer-events: none;
+  border-radius: 9999px;
+  border: 1px solid #d4d4d8;
+  background: #18181b;
+  color: #ffffff;
+  padding: 1px 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+/* Automatically hide orphan/duplicate dividers when user hides context menu options */
+[data-menu-divider]:first-child,
+[data-menu-divider]:last-child,
+[data-menu-divider] + [data-menu-divider] {
+  display: none;
 }

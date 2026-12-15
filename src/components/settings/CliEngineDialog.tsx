@@ -8,7 +8,8 @@ import {
 import { toast } from "sonner";
 import { useInvestigationStore } from "@/store/useInvestigationStore";
 import { detectCliProviders, runCliPrompt } from "@/services/tauriBridge";
-import { resolveActiveCliProvider } from "@/services/cliProvider";
+import { resolveActiveCliProvider, runSharedAiPrompt } from "@/services/cliProvider";
+import { DEFAULT_AI_ENDPOINT } from "@/lib/chatSettings";
 import {
   Dialog,
   DialogContent,
@@ -49,9 +50,11 @@ function CliEngineDialogBody() {
 
   const active = resolveActiveCliProvider(providers, cliSettings);
   const activeProviderInfo =
-    providers.find((p) => p.id === active.providerId) ||
-    providers.find((p) => p.id === cliSettings.mode) ||
-    providers.find((p) => p.available);
+    cliSettings.mode === "endpoint"
+      ? undefined
+      : providers.find((p) => p.id === active.providerId) ||
+        providers.find((p) => p.id === cliSettings.mode) ||
+        providers.find((p) => p.available);
   const detectedModels = activeProviderInfo?.models || [];
   const isCustomModel =
     Boolean(cliSettings.modelOverride) &&
@@ -74,19 +77,27 @@ function CliEngineDialogBody() {
     setTestingId(providerId);
     setTestResult(null);
     try {
-      const res = await runCliPrompt({
-        provider_id: providerId,
-        prompt: "Reply with exactly: OK",
-        model: cliSettings.modelOverride || undefined,
-        custom_command: cliSettings.customCommand || undefined,
-        timeout_secs: 45,
-      });
+      const res =
+        providerId === "endpoint"
+          ? await runSharedAiPrompt({
+              providers,
+              cliSettings: { ...cliSettings, mode: "endpoint" },
+              prompt: "Reply with exactly: OK",
+              timeoutSecs: 45,
+            })
+          : await runCliPrompt({
+              provider_id: providerId,
+              prompt: "Reply with exactly: OK",
+              model: cliSettings.modelOverride || undefined,
+              custom_command: cliSettings.customCommand || undefined,
+              timeout_secs: 45,
+            });
       if (res.ok) {
         setTestResult(`${providerId} responded in ${res.duration_ms}ms`);
         toast.success(`${providerId} OK`);
       } else {
         setTestResult(res.error || res.stderr || "Failed");
-        toast.error(res.error || "CLI error");
+        toast.error(res.error || "AI provider error");
       }
     } finally {
       setTestingId(null);
@@ -112,7 +123,7 @@ function CliEngineDialogBody() {
             </Button>
           </div>
           <DialogDescription>
-            Detects locally installed CLIs (no API keys). Active:{" "}
+            Shared across Chat Nodes and AI Organize. Detects locally installed CLIs (no API keys), or uses an OpenAI-compatible endpoint. Active:{" "}
             <strong className="font-medium text-foreground">
               {active.label}
             </strong>
@@ -121,8 +132,8 @@ function CliEngineDialogBody() {
 
         <ScrollArea className="max-h-[380px] pr-1">
           <div className="space-y-2">
-            {/* Auto & Offline rows */}
-            <div className="grid grid-cols-2 gap-2">
+            {/* Auto, Endpoint & Offline rows */}
+            <div className="grid grid-cols-3 gap-2">
               <button
                 type="button"
                 onClick={() => updateCliSettings({ mode: "auto" })}
@@ -146,6 +157,32 @@ function CliEngineDialogBody() {
 
               <button
                 type="button"
+                onClick={() =>
+                  updateCliSettings({
+                    mode: "endpoint",
+                    endpoint: cliSettings.endpoint || DEFAULT_AI_ENDPOINT,
+                  })
+                }
+                className={cn(
+                  "rounded-lg border p-3 text-left transition-colors",
+                  cliSettings.mode === "endpoint"
+                    ? "border-zinc-900 bg-zinc-50"
+                    : "border-border hover:bg-zinc-50/70"
+                )}
+              >
+                <div className="flex items-center justify-between text-xs font-medium">
+                  <span>HTTP Endpoint</span>
+                  {cliSettings.mode === "endpoint" && (
+                    <Check className="h-3.5 w-3.5" />
+                  )}
+                </div>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">
+                  Ollama or OpenAI-compatible API.
+                </p>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => updateCliSettings({ mode: "offline" })}
                 className={cn(
                   "rounded-lg border p-3 text-left transition-colors",
@@ -161,10 +198,52 @@ function CliEngineDialogBody() {
                   )}
                 </div>
                 <p className="mt-0.5 text-[11px] text-muted-foreground">
-                  Organizes the canvas locally without CLI calls.
+                  Organizes locally without AI calls.
                 </p>
               </button>
             </div>
+
+            {cliSettings.mode === "endpoint" && (
+              <div className="space-y-2 rounded-lg border border-border bg-zinc-50/60 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium">OpenAI-compatible endpoint</span>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2 text-[11px]"
+                    disabled={testingId === "endpoint"}
+                    onClick={() => void handlePing("endpoint")}
+                  >
+                    {testingId === "endpoint" ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Play className="h-3 w-3" />
+                    )}
+                    Test
+                  </Button>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">Endpoint URL</label>
+                    <TextInput
+                      aria-label="Endpoint URL"
+                      value={cliSettings.endpoint ?? DEFAULT_AI_ENDPOINT}
+                      onChange={(e) => updateCliSettings({ endpoint: e.target.value })}
+                      placeholder={DEFAULT_AI_ENDPOINT}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">API key env var</label>
+                    <TextInput
+                      aria-label="Endpoint API key env var"
+                      value={cliSettings.apiKeyEnv ?? ""}
+                      onChange={(e) => updateCliSettings({ apiKeyEnv: e.target.value })}
+                      placeholder="Optional · Desktop"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Detected CLIs */}
             <div className="divide-y divide-border rounded-lg border border-border">
@@ -318,7 +397,11 @@ function CliEngineDialogBody() {
                     onChange={(e) =>
                       updateCliSettings({ modelOverride: e.target.value })
                     }
-                    placeholder="Default"
+                    placeholder={
+                      cliSettings.mode === "endpoint"
+                        ? "Auto-detect from endpoint"
+                        : "Default"
+                    }
                   />
                 )}
               </div>

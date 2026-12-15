@@ -2,10 +2,55 @@ import { toast } from "sonner";
 import { navigateWorkspace, queueWorkspaceNavigation } from "@/lib/workspaceNavigation";
 import type { AppSettings, HotkeyActionId } from "@/types/investigation";
 import { useInvestigationStore } from "@/store/useInvestigationStore";
+import {
+  emitBridgedCanvasEvent,
+  formatHotkeyDisplay,
+  isTypingEventTarget,
+  kernel,
+  keyboardEventToCombo,
+  matchesHotkeyEvent,
+  normalizeHotkeyCombo,
+  type CommandActionGroup,
+} from "@/kernel";
 
-export type CommandActionGroup = "search" | "create" | "canvas" | "navigate" | "app";
+export type { CommandActionGroup };
+export {
+  formatHotkeyDisplay,
+  isTypingEventTarget,
+  keyboardEventToCombo,
+  matchesHotkeyEvent,
+  normalizeHotkeyCombo,
+};
+
+export type ResearchCanvasAction =
+  | "newChat"
+  | "sendChatPrompt"
+  | "editChatPrompt"
+  | "previousChatResult"
+  | "nextChatResult"
+  | "deleteChatResult"
+  | "openChatSettings"
+  | "cropWebFrame"
+  | "newStack"
+  | "toggleSubgoalAggregator"
+  | "subgoalNoteMetadata"
+  | "saveQuoteForLater"
+  | "splitWikipedia"
+  | "toggleArticleSection"
+  | "splitPdf"
+  | "splitPdfRanges"
+  | "toggleFullPdf"
+  | "toggleStackOutput"
+  | "toggleHideNode"
+  | "previousStackCard"
+  | "nextStackCard"
+  | "toggleStackRing"
+  | "removeStackCard"
+  | "searchLiterature"
+  | "openSearchSettings";
 
 export type CommandActionId =
+  | ResearchCanvasAction
   | HotkeyActionId
   | "quickSwitcher"
   | "commandPalette"
@@ -17,6 +62,7 @@ export type CommandActionId =
   | "newFolder"
   | "openFolderMetadata"
   | "aiOrganize"
+  | "aiCanvasCommand"
   | "collapseArchive"
   | "undo"
   | "redo"
@@ -35,13 +81,9 @@ export interface CommandActionDef {
   label: string;
   description: string;
   group: CommandActionGroup;
-  /** Default shortcut combo: single key ("n", "/") or modifier combo ("mod+o", "mod+shift+p", "alt+p"), or "" for unbound */
   defaultShortcut: string;
-  /** If this action backs one of the legacy HotkeyActionId slots in appSettings.hotkeys */
   legacyHotkeyId?: HotkeyActionId;
-  /** If true, appears in Command Palette (⌘K). Defaults to true. */
   showInPalette?: boolean;
-  /** Keywords for Command Palette & Settings search */
   keywords?: string;
 }
 
@@ -152,6 +194,14 @@ export const COMMAND_ACTIONS: CommandActionDef[] = [
   },
 
   // ---- Canvas & Layout ----
+  {
+    id: "aiCanvasCommand",
+    label: "AI Canvas Command (Generate Cards / Flashcards from Opened Canvas)",
+    description: "Open a canvas-aware AI command prompt that reads the open canvas and creates flashcards, notes, goals, or subgoals",
+    group: "canvas",
+    defaultShortcut: "mod+j",
+    keywords: "ai command prompt generate flashcard stack note goal canvas assistant ask",
+  },
   {
     id: "aiOrganize",
     label: "Organize Canvas with AI (Archive-First & Layout)",
@@ -363,6 +413,182 @@ export const COMMAND_ACTIONS: CommandActionDef[] = [
     defaultShortcut: "",
     keywords: "reset folder workspace clear",
   },
+  {
+    id: "newChat",
+    label: "New Chat Node",
+    group: "create",
+    defaultShortcut: "",
+    description: "Ask an AI model about connected or mentioned canvas cards",
+  },
+  {
+    id: "sendChatPrompt",
+    label: "Send Chat Prompt",
+    group: "canvas",
+    defaultShortcut: "",
+    description: "Generate a response from the selected Chat node",
+  },
+  {
+    id: "editChatPrompt",
+    label: "Edit Chat Prompt",
+    group: "canvas",
+    defaultShortcut: "",
+    description: "Reopen the prompt on a Chat node",
+  },
+  {
+    id: "previousChatResult",
+    label: "Previous AI Chat Result",
+    group: "canvas",
+    defaultShortcut: "",
+    description: "View the previous paginated result on the selected Chat node",
+  },
+  {
+    id: "nextChatResult",
+    label: "Next AI Chat Result",
+    group: "canvas",
+    defaultShortcut: "",
+    description: "View the next paginated result on the selected Chat node",
+  },
+  {
+    id: "deleteChatResult",
+    label: "Delete Current AI Chat Result",
+    group: "canvas",
+    defaultShortcut: "",
+    description: "Delete the active result on the selected Chat node when more than one exists",
+  },
+  {
+    id: "openChatSettings",
+    label: "Configure Chat Nodes",
+    group: "app",
+    defaultShortcut: "",
+    description: "Configure Chat Nodes and the shared AI provider",
+  },
+  {
+    id: "cropWebFrame",
+    label: "Crop Live Web Image",
+    group: "canvas",
+    defaultShortcut: "",
+    description: "Capture a region of the selected live web frame as a linked image",
+  },
+  {
+    id: "newStack",
+    label: "New Stack Note",
+    group: "create",
+    description: "Group canvas cards in a stack",
+    defaultShortcut: "",
+  },
+  {
+    id: "toggleSubgoalAggregator",
+    label: "Toggle Subgoal Aggregator",
+    group: "canvas",
+    description: "Use the selected note’s checklists as canvas subgoals, or convert it back",
+    defaultShortcut: "",
+  },
+  {
+    id: "subgoalNoteMetadata",
+    label: "Open Subgoal Note Metadata",
+    group: "canvas",
+    description: "Assign subgoals to a canvas and set their collapsibility",
+    defaultShortcut: "",
+  },
+  {
+    id: "saveQuoteForLater",
+    label: "Save Passage for Later",
+    group: "canvas",
+    description: "Save a cited passage as a subgoal from the selected source",
+    defaultShortcut: "",
+  },
+  {
+    id: "splitWikipedia",
+    label: "Split Wikipedia into Chapter Stack",
+    group: "canvas",
+    description: "Create editable chapter views of the selected article",
+    defaultShortcut: "",
+  },
+  {
+    id: "toggleArticleSection",
+    label: "Toggle Full Wikipedia Article",
+    group: "canvas",
+    description: "Switch between the entire original article and the chapter view",
+    defaultShortcut: "",
+  },
+  {
+    id: "splitPdf",
+    label: "Split PDF at Current Page",
+    group: "canvas",
+    description: "Create two views with the current page starting the second view",
+    defaultShortcut: "",
+  },
+  {
+    id: "splitPdfRanges",
+    label: "Split PDF by Page Range",
+    group: "canvas",
+    description: "Create views for explicit PDF page ranges",
+    defaultShortcut: "",
+  },
+  {
+    id: "toggleFullPdf",
+    label: "Toggle Full PDF Document",
+    group: "canvas",
+    description: "Switch between the PDF page range and the complete original",
+    defaultShortcut: "",
+  },
+  {
+    id: "toggleStackOutput",
+    label: "Toggle Hide Output on Stack",
+    group: "canvas",
+    description: "Control whether the selected card exposes an output port on its stack",
+    defaultShortcut: "",
+  },
+  {
+    id: "toggleHideNode",
+    label: "Hide / Unhide Selected Node(s)",
+    group: "canvas",
+    description: "Hide selected canvas nodes (Hidden: True — hold ⌘ to peek) or unhide them",
+    defaultShortcut: "",
+    keywords: "hide unhide invisible peek command hidden node",
+  },
+  {
+    id: "previousStackCard",
+    label: "Previous Stack Card",
+    group: "canvas",
+    description: "Turn to the previous card in the selected stack",
+    defaultShortcut: "",
+  },
+  {
+    id: "nextStackCard",
+    label: "Next Stack Card",
+    group: "canvas",
+    description: "Turn to the next card in the selected stack",
+    defaultShortcut: "",
+  },
+  {
+    id: "toggleStackRing",
+    label: "Toggle Stack Lock",
+    group: "canvas",
+    description: "Unlock or lock the selected stack",
+    defaultShortcut: "",
+  },
+  {
+    id: "removeStackCard",
+    label: "Remove Current Stack Card",
+    group: "canvas",
+    description: "Move the current card out of the stack and onto the canvas",
+    defaultShortcut: "",
+  },
+  {
+    id: "searchLiterature",
+    label: "Search Research Literature",
+    group: "search",
+    description: "Search scholarly publications with Europe PMC and Crossref",
+    defaultShortcut: "",
+  },
+  {
+    id: "openSearchSettings",
+    label: "Configure Wikipedia Languages & Providers",
+    group: "app",
+    description: "Configure search providers and Wikipedia languages",
+    defaultShortcut: "",
+  },
 ];
 
 export const COMMAND_ACTION_MAP: Record<CommandActionId, CommandActionDef> =
@@ -371,274 +597,139 @@ export const COMMAND_ACTION_MAP: Record<CommandActionId, CommandActionDef> =
     return acc;
   }, {} as Record<CommandActionId, CommandActionDef>);
 
-const MODIFIER_KEYS = new Set([
-  "Control",
-  "Meta",
-  "Shift",
-  "Alt",
-  "OS",
-  "CapsLock",
-  "Tab",
-]);
-
-/**
- * Normalize a keybind string like "Cmd+Shift+P", "mod+o", "N" into canonical
- * lowercase token form: `[mod+][alt+][shift+]<key>` (e.g. "mod+shift+p", "n", "/").
- */
-export function normalizeHotkeyCombo(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
-  const parts = trimmed
-    .toLowerCase()
-    .split("+")
-    .map((p) => p.trim())
-    .filter(Boolean);
-  if (parts.length === 0) return "";
-  // Handle single "+" key edge case
-  if (trimmed === "+") return "+";
-
-  let mod = false;
-  let alt = false;
-  let shift = false;
-  let key = "";
-
-  for (const part of parts) {
-    if (part === "mod" || part === "cmd" || part === "meta" || part === "ctrl" || part === "control" || part === "⌘") {
-      mod = true;
-    } else if (part === "alt" || part === "option" || part === "opt" || part === "⌥") {
-      alt = true;
-    } else if (part === "shift" || part === "⇧") {
-      shift = true;
-    } else {
-      key = part === "comma" ? "," : part === "space" ? " " : part;
-    }
-  }
-  if (!key) return "";
-  const tokens: string[] = [];
-  if (mod) tokens.push("mod");
-  if (alt) tokens.push("alt");
-  if (shift) tokens.push("shift");
-  tokens.push(key);
-  return tokens.join("+");
+export function dispatchResearchCanvasAction(
+  action: ResearchCanvasAction,
+  nodeId?: string,
+  position?: { x: number; y: number },
+  prompt?: string
+) {
+  emitBridgedCanvasEvent(kernel.events, "canvas:research-action", {
+    action,
+    nodeId,
+    position,
+    prompt,
+  });
 }
 
-/**
- * Convert a DOM KeyboardEvent into our canonical shortcut combo string.
- * Returns null if the user only pressed a modifier key (Shift/Meta/Ctrl/Alt).
- */
-export function keyboardEventToCombo(e: KeyboardEvent): string | null {
-  if (MODIFIER_KEYS.has(e.key)) return null;
-  const mod = e.metaKey || e.ctrlKey;
-  const alt = e.altKey;
-  const shift = e.shiftKey;
+function createBuiltinCommandHandlers(): Partial<Record<CommandActionId, () => boolean>> {
+  const researchCanvasActions: ResearchCanvasAction[] = [
+    "newChat",
+    "sendChatPrompt",
+    "editChatPrompt",
+    "previousChatResult",
+    "nextChatResult",
+    "deleteChatResult",
+    "cropWebFrame",
+    "newStack",
+    "toggleSubgoalAggregator",
+    "subgoalNoteMetadata",
+    "saveQuoteForLater",
+    "splitWikipedia",
+    "toggleArticleSection",
+    "splitPdf",
+    "splitPdfRanges",
+    "toggleFullPdf",
+    "toggleStackOutput",
+    "toggleHideNode",
+    "previousStackCard",
+    "nextStackCard",
+    "toggleStackRing",
+    "removeStackCard",
+  ];
 
-  // On macOS, Alt+Letter produces special characters (e.g. Alt+P -> "π"); fall back to e.code
-  let key = e.key.toLowerCase();
-  if (alt && e.code) {
-    if (e.code.startsWith("Key") && e.code.length === 4) {
-      key = e.code.slice(3).toLowerCase();
-    } else if (e.code.startsWith("Digit") && e.code.length === 6) {
-      key = e.code.slice(5);
-    }
-  }
-  if (key === " ") key = "space";
-  if (key === "escape") return null;
+  const handlers: Partial<Record<CommandActionId, () => boolean>> = {};
 
-  const tokens: string[] = [];
-  if (mod) tokens.push("mod");
-  if (alt) tokens.push("alt");
-  // Only include shift if combined with another modifier OR for a letter (so "?" or "/" stays clean)
-  if (shift && (mod || alt || /^[a-z]$/.test(key))) {
-    tokens.push("shift");
-  }
-  tokens.push(key);
-  return normalizeHotkeyCombo(tokens.join("+"));
-}
-
-/** Format canonical combo into crisp macOS-style shortcut badge (e.g. "⌘O", "⌘⇧P", "N", "/"). */
-export function formatHotkeyDisplay(combo: string): string {
-  const norm = normalizeHotkeyCombo(combo);
-  if (!norm) return "";
-  const parts = norm.split("+");
-  const key = parts[parts.length - 1];
-  const hasMod = parts.includes("mod");
-  const hasAlt = parts.includes("alt");
-  const hasShift = parts.includes("shift");
-
-  const keyLabel =
-    key === "space"
-      ? "Space"
-      : key === "arrowup"
-      ? "↑"
-      : key === "arrowdown"
-      ? "↓"
-      : key === "arrowleft"
-      ? "←"
-      : key === "arrowright"
-      ? "→"
-      : key === "enter"
-      ? "↵"
-      : key === "backspace"
-      ? "⌫"
-      : key.length === 1
-      ? key.toUpperCase()
-      : key.charAt(0).toUpperCase() + key.slice(1);
-
-  return `${hasMod ? "⌘" : ""}${hasAlt ? "⌥" : ""}${hasShift ? "⇧" : ""}${keyLabel}`;
-}
-
-export function isTypingEventTarget(target: EventTarget | null): boolean {
-  const el = target as HTMLElement | null;
-  if (!el) return false;
-  const tag = el.tagName;
-  return (
-    tag === "INPUT" ||
-    tag === "TEXTAREA" ||
-    tag === "SELECT" ||
-    el.isContentEditable ||
-    !!el.closest(".ProseMirror")
-  );
-}
-
-/**
- * Check whether a KeyboardEvent matches a canonical hotkey combo.
- * Modifier shortcuts (with `mod` or `alt`) work globally (except when blocked);
- * single-key or Shift+letter shortcuts only match when NOT typing in an input.
- */
-export function matchesHotkeyEvent(
-  e: KeyboardEvent,
-  combo: string,
-  opts?: { isTyping?: boolean }
-): boolean {
-  const norm = normalizeHotkeyCombo(combo);
-  if (!norm) return false;
-  const parts = norm.split("+");
-  const targetKey = parts[parts.length - 1];
-  const wantMod = parts.includes("mod");
-  const wantAlt = parts.includes("alt");
-  const wantShift = parts.includes("shift");
-
-  const isTyping = opts?.isTyping ?? isTypingEventTarget(e.target);
-  if (!wantMod && !wantAlt && isTyping) {
-    return false;
+  for (const action of researchCanvasActions) {
+    handlers[action] = () => {
+      navigateWorkspace({ mode: "canvas" }, () => dispatchResearchCanvasAction(action));
+      return true;
+    };
   }
 
-  const hasMod = e.metaKey || e.ctrlKey;
-  if (hasMod !== wantMod) return false;
-  if (e.altKey !== wantAlt) return false;
-
-  // Resolve physical key when Alt produces accented characters on macOS
-  let eventKey = e.key.toLowerCase();
-  if (e.altKey && e.code) {
-    if (e.code.startsWith("Key") && e.code.length === 4) {
-      eventKey = e.code.slice(3).toLowerCase();
-    } else if (e.code.startsWith("Digit") && e.code.length === 6) {
-      eventKey = e.code.slice(5);
-    }
-  }
-  if (eventKey === " ") eventKey = "space";
-
-  if (wantShift) {
-    if (!e.shiftKey) return false;
-  } else {
-    // Allow Shift only when the key itself requires Shift (e.g. "?", ":")
-    if (e.shiftKey && /^[a-z0-9]$/.test(targetKey)) return false;
-  }
-
-  return eventKey === targetKey;
-}
-
-/** Resolve the active shortcut combo for any action from AppSettings. */
-export function getActionHotkey(
-  actionId: CommandActionId,
-  appSettings: AppSettings
-): string {
-  const def = COMMAND_ACTION_MAP[actionId];
-  if (!def) return "";
-  // Explicit override in commandHotkeys takes precedence (empty string means explicitly cleared)
-  if (
-    appSettings.commandHotkeys &&
-    Object.prototype.hasOwnProperty.call(appSettings.commandHotkeys, actionId)
-  ) {
-    return normalizeHotkeyCombo(appSettings.commandHotkeys[actionId] || "");
-  }
-  if (def.legacyHotkeyId && appSettings.hotkeys?.[def.legacyHotkeyId] !== undefined) {
-    return normalizeHotkeyCombo(appSettings.hotkeys[def.legacyHotkeyId] || "");
-  }
-  return normalizeHotkeyCombo(def.defaultShortcut);
-}
-
-/** Execute any Command Palette / global hotkey action cleanly. */
-export function runCommandAction(actionId: CommandActionId): boolean {
-  const store = useInvestigationStore.getState();
-
-  switch (actionId) {
-    case "quickSwitcher":
+  Object.assign(handlers, {
+    openChatSettings: () => {
+      useInvestigationStore.getState().setSettingsOpen(true, "ai");
+      return true;
+    },
+    searchLiterature: () => {
+      navigateWorkspace({ mode: "canvas" }, () =>
+        useInvestigationStore.getState().setOmnibarOpen(true, "", null, "literature", null)
+      );
+      return true;
+    },
+    openSearchSettings: () => {
+      const store = useInvestigationStore.getState();
+      store.setOmnibarOpen(false);
+      store.setSettingsOpen(true, "search");
+      return true;
+    },
+    quickSwitcher: () => {
+      const store = useInvestigationStore.getState();
       store.setCommandOpen(false);
       store.setQuickSwitcherOpen(!store.quickSwitcherOpen);
       return true;
-    case "commandPalette":
+    },
+    commandPalette: () => {
+      const store = useInvestigationStore.getState();
       store.setQuickSwitcherOpen(false);
       store.setCommandOpen(!store.commandOpen);
       return true;
-    case "omnibar":
+    },
+    omnibar: () => {
       navigateWorkspace({ mode: "canvas" }, () => {
-        useInvestigationStore
-          .getState()
-          .setOmnibarOpen(true, "", null, "wikipedia", null);
+        useInvestigationStore.getState().setOmnibarOpen(true, "", null, "wikipedia", null);
       });
       return true;
-    case "searchPdfs":
+    },
+    searchPdfs: () => {
       navigateWorkspace({ mode: "canvas" }, () => {
-        useInvestigationStore
-          .getState()
-          .setOmnibarOpen(true, "", null, "pdfs", null);
+        useInvestigationStore.getState().setOmnibarOpen(true, "", null, "pdfs", null);
       });
       return true;
-    case "searchSentences":
+    },
+    searchSentences: () => {
       navigateWorkspace({ mode: "canvas" }, () => {
-        useInvestigationStore
-          .getState()
-          .setOmnibarOpen(true, "", null, "sentences", null);
+        useInvestigationStore.getState().setOmnibarOpen(true, "", null, "sentences", null);
       });
       return true;
-    case "newNote": {
+    },
+    newNote: () => {
       navigateWorkspace({ mode: "canvas" }, () => {
-        window.dispatchEvent(new CustomEvent("superlearn:new-note"));
+        emitBridgedCanvasEvent(kernel.events, "canvas:new-note");
       });
       return true;
-    }
-    case "newPdf": {
+    },
+    newPdf: () => {
       navigateWorkspace({ mode: "canvas" }, () => {
-        window.dispatchEvent(new CustomEvent("superlearn:new-pdf"));
+        emitBridgedCanvasEvent(kernel.events, "canvas:new-pdf");
       });
       return true;
-    }
-    case "uploadPdf": {
+    },
+    uploadPdf: () => {
       navigateWorkspace({ mode: "canvas" }, () => {
-        window.dispatchEvent(new CustomEvent("superlearn:add-pdf"));
+        emitBridgedCanvasEvent(kernel.events, "canvas:add-pdf");
       });
       return true;
-    }
-    case "addImage": {
+    },
+    addImage: () => {
       navigateWorkspace({ mode: "canvas" }, () => {
-        window.dispatchEvent(new CustomEvent("superlearn:add-image"));
+        emitBridgedCanvasEvent(kernel.events, "canvas:add-image");
       });
       return true;
-    }
-    case "newGoal": {
+    },
+    newGoal: () => {
       navigateWorkspace({ mode: "canvas" }, () => {
-        window.dispatchEvent(new CustomEvent("superlearn:new-goal"));
+        emitBridgedCanvasEvent(kernel.events, "canvas:new-goal");
       });
       return true;
-    }
-    case "newFlashcard": {
+    },
+    newFlashcard: () => {
       navigateWorkspace({ mode: "canvas" }, () => {
-        window.dispatchEvent(new CustomEvent("superlearn:new-flashcard"));
+        emitBridgedCanvasEvent(kernel.events, "canvas:new-flashcard");
       });
       return true;
-    }
-    case "newFolder": {
+    },
+    newFolder: () => {
       queueWorkspaceNavigation("Creating folder…", () => {
         const s = useInvestigationStore.getState();
         s.createVaultFolder(`Folder ${s.cases.length + 1}`);
@@ -646,8 +737,9 @@ export function runCommandAction(actionId: CommandActionId): boolean {
         toast.success("Created new vault folder");
       });
       return true;
-    }
-    case "openFolderMetadata": {
+    },
+    openFolderMetadata: () => {
+      const store = useInvestigationStore.getState();
       if (store.activeArchiveId) {
         store.setSelectedItem({ type: "archive", id: store.activeArchiveId });
       } else {
@@ -655,25 +747,35 @@ export function runCommandAction(actionId: CommandActionId): boolean {
       }
       store.setRightPanelOpen(true);
       return true;
-    }
-    case "aiOrganize":
+    },
+    aiCanvasCommand: () => {
+      navigateWorkspace({ mode: "canvas" }, () => {
+        useInvestigationStore.getState().setAiCanvasCommandOpen(true);
+      });
+      return true;
+    },
+    aiOrganize: () => {
       navigateWorkspace({ mode: "canvas" }, () => {
         useInvestigationStore.getState().setAiOrganizeOpen(true);
       });
       return true;
-    case "forceLayout":
+    },
+    forceLayout: () => {
       navigateWorkspace({ mode: "canvas" }, () => {
         useInvestigationStore.getState().forceArrangeCanvas();
-        window.dispatchEvent(new CustomEvent("superlearn:fit-canvas"));
+        emitBridgedCanvasEvent(kernel.events, "canvas:fit");
         toast.success("Arranged reading tree (L→R)");
       });
       return true;
-    case "groupCards": {
+    },
+    groupCards: () => {
+      const store = useInvestigationStore.getState();
       const grp = store.createGroupFromSelection(store.selectedCanvasIds);
       toast.success(`Created "${grp.title}"`);
       return true;
-    }
-    case "collapseArchive": {
+    },
+    collapseArchive: () => {
+      const store = useInvestigationStore.getState();
       const arch = store.collapseSelectionIntoArchive(store.selectedCanvasIds);
       if (arch) {
         toast.success(`Collapsed into Archive "${arch.title}"`);
@@ -681,33 +783,42 @@ export function runCommandAction(actionId: CommandActionId): boolean {
         toast.info("Select one or more cards on the canvas first");
       }
       return true;
-    }
-    case "undo": {
-      const label = store.undo();
+    },
+    undo: () => {
+      const label = useInvestigationStore.getState().undo();
       if (label) toast.info(`Undid: ${label}`);
       return true;
-    }
-    case "redo": {
-      const label = store.redo();
+    },
+    redo: () => {
+      const label = useInvestigationStore.getState().redo();
       if (label) toast.info(`Redid: ${label}`);
       return true;
-    }
-    case "viewCanvas":
+    },
+    viewCanvas: () => {
       navigateWorkspace({ mode: "canvas" });
       return true;
-    case "viewFlashcards":
+    },
+    viewFlashcards: () => {
       navigateWorkspace({ mode: "flashcards" });
       return true;
-    case "toggleSubgoals":
+    },
+    toggleSubgoals: () => {
+      const store = useInvestigationStore.getState();
       store.setSubgoalsHudOpen(!store.subgoalsHudOpen);
       return true;
-    case "toggleSidebar":
+    },
+    toggleSidebar: () => {
+      const store = useInvestigationStore.getState();
       store.setLeftSidebarOpen(!store.leftSidebarOpen);
       return true;
-    case "toggleInspector":
+    },
+    toggleInspector: () => {
+      const store = useInvestigationStore.getState();
       store.setRightPanelOpen(!store.rightPanelOpen);
       return true;
-    case "toggleCursor": {
+    },
+    toggleCursor: () => {
+      const store = useInvestigationStore.getState();
       const next = store.canvasCursorMode === "pan" ? "select" : "pan";
       store.setCanvasCursorMode(next);
       toast.info(
@@ -716,29 +827,68 @@ export function runCommandAction(actionId: CommandActionId): boolean {
           : "Select cursor — drag to box-select cards"
       );
       return true;
-    }
-    case "fitBoard":
+    },
+    fitBoard: () => {
       navigateWorkspace({ mode: "canvas" }, () => {
-        window.dispatchEvent(new CustomEvent("superlearn:fit-canvas"));
+        emitBridgedCanvasEvent(kernel.events, "canvas:fit");
       });
       return true;
-    case "openSettings":
+    },
+    openSettings: () => {
+      const store = useInvestigationStore.getState();
       store.setSettingsOpen(!store.settingsOpen);
       return true;
-    case "openVaultManager":
-      store.setVaultManagerOpen(true, "home");
+    },
+    openVaultManager: () => {
+      useInvestigationStore.getState().setVaultManagerOpen(true, "home");
       return true;
-    case "openCaseHub":
-      store.setCaseHubOpen(true);
+    },
+    openCaseHub: () => {
+      useInvestigationStore.getState().setCaseHubOpen(true);
       return true;
-    case "openCliSettings":
-      store.setCliSettingsOpen(true);
+    },
+    openCliSettings: () => {
+      useInvestigationStore.getState().setCliSettingsOpen(true);
       return true;
-    case "resetActiveCase":
-      store.resetActiveCase();
+    },
+    resetActiveCase: () => {
+      useInvestigationStore.getState().resetActiveCase();
       toast.success("Workspace reset");
       return true;
-    default:
-      return false;
+    },
+  });
+
+  return handlers;
+}
+
+let coreCommandsBootstrapped = false;
+
+export function ensureCoreCommandsRegistered(): void {
+  if (coreCommandsBootstrapped) return;
+  coreCommandsBootstrapped = true;
+  const handlers = createBuiltinCommandHandlers();
+  for (const def of COMMAND_ACTIONS) {
+    const handler = handlers[def.id] ?? (() => false);
+    kernel.commands.register(def, handler);
   }
+}
+
+// Register immediately at module load so CommandPalette, Hotkeys, and plugins see all actions.
+ensureCoreCommandsRegistered();
+
+/** Resolve the active shortcut combo for any action from AppSettings. */
+export function getActionHotkey(
+  actionId: CommandActionId,
+  appSettings: AppSettings
+): string {
+  ensureCoreCommandsRegistered();
+  return kernel.commands.getActionHotkey(actionId, appSettings);
+}
+
+/** Execute any Command Palette / global hotkey action cleanly via the kernel CommandRegistry. */
+export function runCommandAction(actionId: CommandActionId): boolean {
+  ensureCoreCommandsRegistered();
+  const handled = kernel.commands.execute(actionId);
+  kernel.events.emit("command:executed", { actionId, handled });
+  return handled;
 }

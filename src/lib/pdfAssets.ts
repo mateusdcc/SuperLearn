@@ -1,3 +1,5 @@
+import { getPdfBounds } from "@/lib/sourceViews";
+import type { PdfNodeModel, PdfPageRange } from "@/types/investigation";
 import * as pdfjsLib from "pdfjs-dist";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import {
@@ -16,7 +18,7 @@ export { pdfjsLib };
 
 const IDB_NAME = "superlearn-pdf-blobs";
 const IDB_STORE = "pdfs";
-const memoryPdfCache = new Map<string, Uint8Array>();
+const memoryPdfCache = new Map<string, Blob>();
 
 function openPdfDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
@@ -37,14 +39,14 @@ function openPdfDb(): Promise<IDBDatabase | null> {
   });
 }
 
-async function putPdfInIdb(key: string, bytes: Uint8Array): Promise<void> {
-  memoryPdfCache.set(key, bytes);
+async function putPdfInIdb(key: string, blob: Blob): Promise<void> {
+  memoryPdfCache.set(key, blob);
   const db = await openPdfDb();
   if (!db) return;
   await new Promise<void>((resolve) => {
     try {
       const tx = db.transaction(IDB_STORE, "readwrite");
-      tx.objectStore(IDB_STORE).put(bytes, key);
+      tx.objectStore(IDB_STORE).put(blob, key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {
@@ -53,7 +55,7 @@ async function putPdfInIdb(key: string, bytes: Uint8Array): Promise<void> {
   });
 }
 
-async function getPdfFromIdb(key: string): Promise<Uint8Array | null> {
+async function getPdfFromIdb(key: string): Promise<Blob | null> {
   const cached = memoryPdfCache.get(key);
   if (cached) return cached;
   const db = await openPdfDb();
@@ -63,17 +65,14 @@ async function getPdfFromIdb(key: string): Promise<Uint8Array | null> {
       const tx = db.transaction(IDB_STORE, "readonly");
       const req = tx.objectStore(IDB_STORE).get(key);
       req.onsuccess = () => {
-        const val = req.result;
-        if (val instanceof Uint8Array) {
-          memoryPdfCache.set(key, val);
-          resolve(val);
-        } else if (val instanceof ArrayBuffer) {
-          const u8 = new Uint8Array(val);
-          memoryPdfCache.set(key, u8);
-          resolve(u8);
-        } else {
-          resolve(null);
-        }
+        const value: unknown = req.result;
+        // Older browser vaults stored typed arrays directly.
+        const blob = value instanceof Blob ? value
+          : value instanceof Uint8Array || value instanceof ArrayBuffer
+            ? new Blob([value as ArrayBuffer], { type: "application/pdf" })
+            : null;
+        if (blob) memoryPdfCache.set(key, blob);
+        resolve(blob);
       };
       req.onerror = () => resolve(null);
     } catch {
@@ -102,9 +101,9 @@ export async function loadPdfBytes(src: string): Promise<Uint8Array> {
 
   if (src.startsWith("idb-pdf://")) {
     const key = src.slice("idb-pdf://".length);
-    const bytes = await getPdfFromIdb(key);
-    if (!bytes) throw new Error("PDF binary not found in local browser storage");
-    return bytes;
+    const blob = await getPdfFromIdb(key);
+    if (!blob) throw new Error("PDF binary not found in local browser storage");
+    return new Uint8Array(await blob.arrayBuffer());
   }
 
   if (src.startsWith("data:")) {
@@ -127,17 +126,100 @@ export interface OpenedPdfDocument {
   destroy: () => Promise<void>;
 }
 
+const PDF_CHUNK_SIZE = 64 * 1024;
+
+async function createPdfLoadingTask(src: string) {
+  const options = { disableStream: true, disableAutoFetch: true, rangeChunkSize: PDF_CHUNK_SIZE };
+  if (/^(https?:|blob:)/i.test(src)) return pdfjsLib.getDocument({ ...options, url: src });
+
+  if (src.startsWith("idb-pdf://")) {
+    const blob = await getPdfFromIdb(src.slice("idb-pdf://".length));
+    if (!blob) throw new Error("PDF binary not found in local browser storage");
+    const initial = new Uint8Array(await blob.slice(0, PDF_CHUNK_SIZE).arrayBuffer());
+    const range = new pdfjsLib.PDFDataRangeTransport(blob.size, initial, true);
+    const task = pdfjsLib.getDocument({ ...options, range });
+    let aborted = false;
+    range.abort = () => { aborted = true; };
+    range.requestDataRange = (start, end) => {
+      void blob.slice(start, end).arrayBuffer().then((buffer) => {
+        if (!aborted) range.onDataRange(start, new Uint8Array(buffer));
+      }).catch(() => { if (!aborted) void task.destroy(); });
+    };
+    return task;
+  }
+
+  if (isTauriRuntime() && !src.startsWith("data:")) {
+    const url = resolveVaultAssetUrl(src);
+    const controller = new AbortController();
+    const fetchRange = (start: number, end: number) => fetch(url, {
+      headers: { Range: `bytes=${start}-${end - 1}` }, signal: controller.signal,
+    });
+    const initial = await fetchRange(0, PDF_CHUNK_SIZE);
+    if (!initial.ok) throw new Error(`Could not open PDF (${initial.status})`);
+    const bytes = new Uint8Array(await initial.arrayBuffer());
+    const size = Number(initial.headers.get("Content-Range")?.split("/").pop());
+    if (initial.status !== 206 || !size) {
+      if (initial.status === 206) throw new Error("The PDF size is missing from the range response");
+      return pdfjsLib.getDocument({ data: bytes });
+    }
+    const range = new pdfjsLib.PDFDataRangeTransport(size, bytes, true);
+    const task = pdfjsLib.getDocument({ ...options, range });
+    range.abort = () => controller.abort();
+    range.requestDataRange = (start, end) => {
+      void fetchRange(start, end).then(async (response) => {
+        if (response.status !== 206) throw new Error("The PDF range could not be read");
+        const chunk = new Uint8Array(await response.arrayBuffer());
+        if (chunk.length !== end - start) throw new Error("Incomplete PDF range");
+        range.onDataRange(start, chunk);
+      }).catch(() => {
+        if (!controller.signal.aborted) void task.destroy();
+      });
+    };
+    return task;
+  }
+
+  return pdfjsLib.getDocument({ data: (await loadPdfBytes(src)).slice() });
+}
+
+interface SharedPdf {
+  task: ReturnType<typeof createPdfLoadingTask>;
+  users: number;
+  dispose?: ReturnType<typeof setTimeout>;
+}
+
+const openPdfs = new Map<string, SharedPdf>();
+
 export async function openPdfDocument(src: string): Promise<OpenedPdfDocument> {
-  const rawBytes = await loadPdfBytes(src);
-  // Copy buffer because pdf.js may transfer ownership to its worker
-  const copy = new Uint8Array(rawBytes.byteLength);
-  copy.set(rawBytes);
-  const task = pdfjsLib.getDocument({ data: copy });
-  const doc = await task.promise;
-  return {
-    doc,
-    destroy: () => task.destroy(),
-  };
+  if (!src) throw new Error("Empty PDF source");
+  let entry = openPdfs.get(src);
+  if (!entry) {
+    entry = { task: createPdfLoadingTask(src), users: 0 };
+    openPdfs.set(src, entry);
+  }
+  const shared = entry;
+  clearTimeout(shared.dispose);
+  shared.users++;
+  try {
+    const task = await shared.task;
+    const doc = await task.promise;
+    let released = false;
+    return {
+      doc,
+      destroy: async () => {
+        if (released) return;
+        released = true;
+        if (--shared.users > 0) return;
+        shared.dispose = setTimeout(() => {
+          if (openPdfs.get(src) === shared) openPdfs.delete(src);
+          void task.destroy();
+        }, 5000);
+      },
+    };
+  } catch (error) {
+    if (openPdfs.get(src) === shared) openPdfs.delete(src);
+    void shared.task.then((task) => task.destroy()).catch(() => undefined);
+    throw error;
+  }
 }
 
 export interface SavedPdfResult {
@@ -190,7 +272,7 @@ export async function ingestPdfFileToVault(
     savedSrc = await saveVaultImage(vaultPath, fileName, dataUrl);
   } else {
     const key = uid("pdfblob");
-    await putPdfInIdb(key, bytes);
+    await putPdfInIdb(key, file);
     savedSrc = `idb-pdf://${key}`;
   }
 
@@ -372,35 +454,30 @@ export async function extractEmbeddedImagesFromPdfPage(
   return results;
 }
 
-const pdfPageTextCache = new Map<string, string[]>();
+const pdfPageTextCache = new Map<string, Map<number, Promise<string>>>();
 
-/**
- * Extracts and caches normalized plain text for EVERY page of a PDF document.
- * Subsequent queries across multi-hundred-page books run instantaneously from cache.
- */
-export async function extractAllPdfPageTexts(src: string): Promise<string[]> {
-  if (!src) return [];
-  const cached = pdfPageTextCache.get(src);
-  if (cached) return cached;
-
+async function extractPdfPageTexts(src: string, view?: PdfPageRange) {
   const { doc, destroy } = await openPdfDocument(src);
   try {
-    const pages: string[] = [];
-    for (let p = 1; p <= doc.numPages; p++) {
+    const cached = pdfPageTextCache.get(src) ?? new Map<number, Promise<string>>();
+    pdfPageTextCache.set(src, cached);
+    const pages = new Map<number, string>();
+    const start = Math.max(1, view?.start ?? 1);
+    const end = Math.min(doc.numPages, view?.end ?? doc.numPages);
+    for (let page = start; page <= end; page++) {
+      let text = cached.get(page);
+      if (!text) {
+        text = doc.getPage(page).then((proxy) => proxy.getTextContent()).then((content) =>
+          content.items.map((item) => ("str" in item ? item.str : "")).join(" ").replace(/\s+/g, " ").trim()
+        );
+        cached.set(page, text);
+      }
       try {
-        const page = await doc.getPage(p);
-        const tc = await page.getTextContent();
-        const text = tc.items
-          .map((it) => ("str" in it ? it.str : ""))
-          .join(" ")
-          .replace(/\s+/g, " ")
-          .trim();
-        pages.push(text);
+        pages.set(page, await text);
       } catch {
-        pages.push("");
+        cached.delete(page);
       }
     }
-    pdfPageTextCache.set(src, pages);
     return pages;
   } finally {
     await destroy();
@@ -441,14 +518,7 @@ function extractContextSnippet(text: string, matchStart: number, queryLen: numbe
  * Search across all pages (and highlights) of the selected PDF nodes on the canvas.
  */
 export async function searchAcrossCanvasPdfs(
-  pdfs: Array<{
-    id: string;
-    title: string;
-    fileName: string;
-    src: string;
-    extractedText?: string;
-    highlights?: Array<{ id: string; page: number; text: string }>;
-  }>,
+  pdfs: PdfNodeModel[],
   selectedPdfIds: Set<string>,
   rawQuery: string,
   maxResults = 40
@@ -465,7 +535,9 @@ export async function searchAcrossCanvasPdfs(
 
     // 1. Check saved highlights first (high-signal passages)
     const seenKeys = new Set<string>();
+    const bounds = getPdfBounds(pdf);
     for (const hl of pdf.highlights || []) {
+      if (pdf.pageRange && (hl.page < bounds.start || hl.page > bounds.end)) continue;
       if (hl.text.toLowerCase().includes(qLower)) {
         const key = `${hl.page}:${hl.text.slice(0, 48).toLowerCase()}`;
         if (!seenKeys.has(key)) {
@@ -484,19 +556,15 @@ export async function searchAcrossCanvasPdfs(
     }
 
     // 2. Search across every page of the PDF document
-    let pageTexts: string[] = [];
+    let pageTexts = new Map<number, string>();
     try {
-      pageTexts = await extractAllPdfPageTexts(pdf.src);
+      pageTexts = await extractPdfPageTexts(pdf.src, pdf.pageRange && !pdf.showFullDocument ? bounds : undefined);
     } catch {
-      if (pdf.extractedText) {
-        pageTexts = [pdf.extractedText];
-      }
+      if (pdf.extractedText && bounds.start === 1) pageTexts.set(1, pdf.extractedText);
     }
 
-    for (let idx = 0; idx < pageTexts.length; idx++) {
+    for (const [pageNum, text] of pageTexts) {
       if (matches.length >= maxResults) break;
-      const pageNum = idx + 1;
-      const text = pageTexts[idx];
       if (!text) continue;
 
       const lower = text.toLowerCase();

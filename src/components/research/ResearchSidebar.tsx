@@ -54,467 +54,35 @@ import {
   getArchiveBreadcrumbPath,
   getCardOwnerArchiveId,
 } from "@/lib/archiveUtils";
+import {
+  analyzeCanvasDeletionImpact,
+  type CanvasDeletionImpact,
+} from "@/lib/aggregators";
 import { isTauriRuntime, revealInFinder } from "@/services/tauriBridge";
+import { CanvasDeleteWarningDialog } from "./CanvasDeleteWarningDialog";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/primitives";
 import { cn } from "@/lib/utils";
 
-const CLUSTER_TONES: Record<CardColor, string> = {
-  white: "text-zinc-500",
-  sage: "text-emerald-700",
-  lavender: "text-violet-700",
-  sky: "text-sky-700",
-  yellow: "text-amber-700",
-  rose: "text-rose-700",
-};
-const CONNECTION_TONES: CardColor[] = ["sky", "sage", "lavender", "yellow", "rose"];
-
-type MovableKind = "note" | "source" | "goal" | "flashcard" | "image" | "pdf" | "archive" | "symlink";
-
-interface DragMovePayload {
-  kind: MovableKind;
-  itemId: string;
-  sourceCaseId: string;
-  title: string;
-  action?: "move" | "symlink";
-}
-
-type SidebarMenuTarget =
-  | { kind: "empty"; x: number; y: number }
-  | { kind: "rootFolder"; x: number; y: number; folderDef: CaseDefinition }
-  | {
-      kind: "archive";
-      x: number;
-      y: number;
-      rootDef: CaseDefinition;
-      archive: ArchiveNodeModel;
-    }
-  | {
-      kind: "file";
-      x: number;
-      y: number;
-      fileKind: Exclude<MovableKind, "archive">;
-      itemId: string;
-      title: string;
-      rootDef: CaseDefinition;
-      scopeArchiveId: string | null;
-    };
-
-type FileCluster = { id: string; title: string; tone: CardColor; ids: string[] };
-type ExplorerFile = { id: string; cluster: FileCluster; render?: () => React.ReactNode };
-const FILE_ROW_HEIGHT = 26;
-const CLUSTER_ROW_HEIGHT = 19;
-const FILE_PAGE_SIZE = 24;
-const DRAG_MIME = "application/x-superlearn-move";
-
-function ExplorerFilePage({
-  rows,
-  viewport,
-  windowed,
-}: {
-  rows: ExplorerFile[];
-  viewport: React.RefObject<HTMLDivElement>;
-  windowed: boolean;
-}) {
-  const ref = useRef<HTMLDivElement>(null);
-  const visible = useInView(ref, {
-    root: windowed ? viewport : undefined,
-    margin: "180px 0px",
-  });
-  const height = rows.reduce(
-    (total, row) => total + (row.render ? FILE_ROW_HEIGHT : CLUSTER_ROW_HEIGHT),
-    0
-  );
-  const sections: ExplorerFile[][] = [];
-  if (!windowed || visible) {
-    for (const row of rows) {
-      const last = sections[sections.length - 1];
-      if (last?.[0].cluster === row.cluster) last.push(row);
-      else sections.push([row]);
-    }
-  }
-
-  return (
-    <div ref={windowed ? ref : undefined} style={{ height }}>
-      {sections.map(([first, ...rest]) => (
-        <section
-          key={first.cluster.id}
-          aria-label={first.render ? undefined : first.cluster.title}
-          className={cn("relative", CLUSTER_TONES[first.cluster.tone])}
-        >
-          {first.render ? (
-            first.render()
-          ) : (
-            <p
-              className="h-[19px] truncate px-2 pt-1 text-[10px] leading-[15px] font-medium"
-              title={first.cluster.title}
-            >
-              {first.cluster.title}
-            </p>
-          )}
-          {rest.map((row) => row.render?.())}
-        </section>
-      ))}
-    </div>
-  );
-}
-
-type ExplorerScope = {
-  archives: ArchiveNodeModel[];
-  clusters: FileCluster[];
-  notes: CaseSessionState["notes"];
-  sources: CaseSessionState["sources"];
-  goals: CaseSessionState["goals"];
-  flashcards: CaseSessionState["flashcards"];
-  images: CaseSessionState["images"];
-  pdfs: NonNullable<CaseSessionState["pdfs"]>;
-  symlinks: NonNullable<CaseSessionState["symlinks"]>;
-};
-
-const folderIndexCache = new WeakMap<
-  CaseDefinition,
-  {
-    inputs: unknown[];
-    scopes: Map<string | null, ExplorerScope>;
-  }
->();
-
-function indexFolder(root: CaseDefinition, session: CaseSessionState | undefined) {
-  const inputs = [
-    session?.archives,
-    session?.groups,
-    session?.cardLayouts,
-    session?.edges,
-    session?.notes,
-    session?.sources,
-    session?.goals,
-    session?.flashcards,
-    session?.images,
-    session?.pdfs,
-    session?.symlinks,
-  ];
-  const cached = folderIndexCache.get(root);
-  if (cached && inputs.every((value, index) => value === cached.inputs[index])) {
-    return cached.scopes;
-  }
-
-  const archives = session?.archives ?? [];
-  const groups = session?.groups ?? root.starterGroups ?? [];
-  const layouts = session?.cardLayouts ?? root.starterLayouts ?? {};
-  const notes = session?.notes ?? root.starterNotes;
-  const sources = session?.sources ?? root.starterSources;
-  const goals = session?.goals ?? root.starterGoals ?? [];
-  const flashcards = session?.flashcards ?? root.starterFlashcards ?? [];
-  const images = session?.images ?? root.starterImages ?? [];
-  const pdfs = session?.pdfs ?? root.starterPdfs ?? [];
-  const symlinks = session?.symlinks ?? root.starterSymlinks ?? [];
-  const allFiles = [
-    ...notes,
-    ...sources,
-    ...goals,
-    ...flashcards,
-    ...images,
-    ...pdfs,
-    ...symlinks.map((sy) => ({ id: sy.id, title: sy.alias || "Symlink" })),
-  ];
-  const children = new Map<string | null, ExplorerScope>();
-  const getScope = (id: string | null) => {
-    let scope = children.get(id);
-    if (!scope) {
-      scope = {
-        archives: [],
-        clusters: [],
-        notes: [],
-        sources: [],
-        goals: [],
-        flashcards: [],
-        images: [],
-        pdfs: [],
-        symlinks: [],
-      };
-      children.set(id, scope);
-    }
-    return scope;
-  };
-  const owner = new Map<string, string>();
-  for (const archive of archives) {
-    getScope(archive.parentArchiveId ?? null).archives.push(archive);
-    for (const id of archive.memberIds) owner.set(id, archive.id);
-  }
-
-  for (const note of notes) getScope(owner.get(note.id) ?? null).notes.push(note);
-  for (const source of sources) getScope(owner.get(source.id) ?? null).sources.push(source);
-  for (const goal of goals) getScope(owner.get(goal.id) ?? null).goals.push(goal);
-  for (const deck of flashcards) getScope(owner.get(deck.id) ?? null).flashcards.push(deck);
-  for (const img of images) getScope(owner.get(img.id) ?? null).images.push(img);
-  for (const pdf of pdfs) getScope(owner.get(pdf.id) ?? null).pdfs.push(pdf);
-  for (const sym of symlinks) getScope(owner.get(sym.id) ?? null).symlinks.push(sym);
-
-  const adjacency = new Map<string, string[]>();
-  const titles = new Map(allFiles.map(({ id, title }) => [id, title]));
-  const archiveTitles = new Map(archives.map(({ id, title }) => [id, title]));
-  const addNeighbor = (source: string, target: string) => {
-    const neighbors = adjacency.get(source);
-    if (neighbors) neighbors.push(target);
-    else adjacency.set(source, [target]);
-  };
-  for (const { source, target } of session?.edges ?? root.starterEdges) {
-    if (owner.get(source) !== owner.get(target)) continue;
-    if (
-      !(titles.has(source) || archiveTitles.has(source)) ||
-      !(titles.has(target) || archiveTitles.has(target))
-    ) {
-      continue;
-    }
-    addNeighbor(source, target);
-    addNeighbor(target, source);
-  }
-
-  const groupById = new Map(groups.map((group) => [group.id, group]));
-  const clusters = new Map<string, FileCluster>();
-  const sectionMembers = new Set<string>();
-  const ordered = [...allFiles].sort((first, second) => {
-    const a = layouts[first.id];
-    const b = layouts[second.id];
-    return (
-      (a?.y ?? 0) - (b?.y ?? 0) ||
-      (a?.x ?? 0) - (b?.x ?? 0) ||
-      first.title.localeCompare(second.title)
-    );
-  });
-  for (const file of ordered) {
-    const id = layouts[file.id]?.groupId;
-    const group = id && groupById.get(id);
-    if (!group || (group.archiveId ?? null) !== (owner.get(file.id) ?? null)) continue;
-    sectionMembers.add(file.id);
-    let cluster = clusters.get(group.id);
-    if (!cluster) {
-      cluster = { id: group.id, title: group.title, tone: group.color, ids: [] };
-      clusters.set(group.id, cluster);
-      getScope(owner.get(file.id) ?? null).clusters.push(cluster);
-    }
-    cluster.ids.push(file.id);
-  }
-
-  const visited = new Set(sectionMembers);
-  const looseByScope = new Map<string | null, string[]>();
-  const order = new Map(ordered.map(({ id }, index) => [id, index]));
-  let connectionIndex = 0;
-  for (const file of ordered) {
-    if (visited.has(file.id)) continue;
-    const component = [file.id];
-    const linkedSections = new Set<string>();
-    visited.add(file.id);
-    for (const id of component) {
-      for (const neighbor of adjacency.get(id) ?? []) {
-        const sectionId = layouts[neighbor]?.groupId;
-        if (sectionId && sectionMembers.has(neighbor)) linkedSections.add(sectionId);
-        if (visited.has(neighbor)) continue;
-        visited.add(neighbor);
-        component.push(neighbor);
-      }
-    }
-    const scopeId = owner.get(file.id) ?? null;
-    const scope = getScope(scopeId);
-    if (component.length === 1 && linkedSections.size === 0) {
-      const loose = looseByScope.get(scopeId) ?? [];
-      loose.push(file.id);
-      looseByScope.set(scopeId, loose);
-      continue;
-    }
-    const archive = component.find((id) => archiveTitles.has(id));
-    const sectionId = linkedSections.size === 1 ? [...linkedSections][0] : undefined;
-    const section = sectionId ? groupById.get(sectionId) : undefined;
-    const connectedTitle = section?.title ?? (archive ? archiveTitles.get(archive) : undefined);
-    const ids = component
-      .filter((id) => order.has(id))
-      .sort((first, second) => order.get(first)! - order.get(second)!);
-    scope.clusters.push({
-      id: file.id,
-      title: connectedTitle ? `Linked to ${connectedTitle}` : `Connected to ${file.title}`,
-      tone: section?.color ?? CONNECTION_TONES[connectionIndex++ % CONNECTION_TONES.length],
-      ids,
-    });
-  }
-  for (const [scopeId, ids] of looseByScope) {
-    getScope(scopeId).clusters.push({ id: "unlinked", title: "Unlinked", tone: "white", ids });
-  }
-  folderIndexCache.set(root, { inputs, scopes: children });
-  return children;
-}
-
-function ExplorerFileRow({
-  selected,
-  icon,
-  title,
-  badge,
-  isRenaming,
-  renameDraft,
-  onRenameChange,
-  onRenameCommit,
-  onRenameCancel,
-  onClick,
-  onContextMenu,
-  onDragStart,
-}: {
-  selected: boolean;
-  icon: React.ReactNode;
-  title: string;
-  badge?: string;
-  isRenaming?: boolean;
-  renameDraft?: string;
-  onRenameChange?: (val: string) => void;
-  onRenameCommit?: () => void;
-  onRenameCancel?: () => void;
-  onClick: () => void;
-  onContextMenu: (e: React.MouseEvent) => void;
-  onDragStart: (e: React.DragEvent) => void;
-}) {
-  return (
-    <div
-      data-vault-file
-      draggable={!isRenaming}
-      onDragStart={onDragStart}
-      onClick={onClick}
-      onContextMenu={onContextMenu}
-      className={cn(
-        "group flex h-[26px] cursor-pointer items-center gap-1.5 rounded-md px-2 text-[12px] transition-colors select-none",
-        selected
-          ? "bg-zinc-200/75 font-medium text-zinc-950"
-          : "text-zinc-600 hover:bg-zinc-100/90 hover:text-zinc-900"
-      )}
-    >
-      <span className="shrink-0">{icon}</span>
-      {isRenaming ? (
-        <input
-          autoFocus
-          value={renameDraft ?? title}
-          onClick={(e) => e.stopPropagation()}
-          onChange={(e) => onRenameChange?.(e.target.value)}
-          onBlur={() => onRenameCommit?.()}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") onRenameCommit?.();
-            if (e.key === "Escape") onRenameCancel?.();
-          }}
-          className="min-w-0 flex-1 rounded border border-zinc-300 bg-white px-1 py-0 text-xs text-zinc-900 focus:outline-none"
-        />
-      ) : (
-        <span className="min-w-0 flex-1 truncate">{title}</span>
-      )}
-      {badge && !isRenaming && (
-        <span className="shrink-0 font-mono text-[9.5px] text-zinc-400">
-          {badge}
-        </span>
-      )}
-    </div>
-  );
-}
-
-/**
- * Zero-flicker fixed-position context menu for the Left Navigator Panel.
- * Opens synchronously at cursor coordinates (never flashes at bottom of viewport).
- */
-function SidebarContextMenu({
-  target,
-  onClose,
-  children,
-}: {
-  target: { x: number; y: number } | null;
-  onClose: () => void;
-  children: React.ReactNode;
-}) {
-  const menuRef = useRef<HTMLDivElement>(null);
-  const [coords, setCoords] = useState<{ left: number; top: number; ready: boolean }>(() => ({
-    left: target ? Math.max(8, Math.min(target.x, window.innerWidth - 220)) : 0,
-    top: target ? Math.max(8, Math.min(target.y, window.innerHeight - 240)) : 0,
-    ready: false,
-  }));
-
-  useLayoutEffect(() => {
-    if (!target) return;
-    const el = menuRef.current;
-    const w = el?.offsetWidth || 200;
-    const h = el?.offsetHeight || 220;
-    const pad = 8;
-    const left = Math.max(pad, Math.min(target.x, window.innerWidth - w - pad));
-    const top = Math.max(pad, Math.min(target.y, window.innerHeight - h - pad));
-    setCoords({ left, top, ready: true });
-  }, [target]);
-
-  useEffect(() => {
-    if (!target) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    const onPointerDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        onClose();
-      }
-    };
-    const onScroll = () => onClose();
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("mousedown", onPointerDown, true);
-    window.addEventListener("resize", onScroll);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("mousedown", onPointerDown, true);
-      window.removeEventListener("resize", onScroll);
-    };
-  }, [target, onClose]);
-
-  if (!target) return null;
-
-  return createPortal(
-    <div
-      ref={menuRef}
-      role="menu"
-      aria-label="Navigator context menu"
-      style={{
-        left: coords.left,
-        top: coords.top,
-        visibility: coords.ready ? "visible" : "hidden",
-      }}
-      onContextMenu={(e) => e.preventDefault()}
-      className="fixed z-50 min-w-[196px] rounded-xl border border-zinc-200 bg-white/98 p-1 text-zinc-800 shadow-xl backdrop-blur-md"
-    >
-      {children}
-    </div>,
-    document.body
-  );
-}
-
-function SidebarMenuItem({
-  icon,
-  label,
-  danger,
-  onClick,
-}: {
-  icon?: React.ReactNode;
-  label: string;
-  danger?: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="menuitem"
-      onClick={onClick}
-      className={cn(
-        "flex w-full cursor-pointer select-none items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
-        danger
-          ? "text-red-600 hover:bg-red-50 hover:text-red-700"
-          : "text-zinc-700 hover:bg-zinc-100 hover:text-zinc-950"
-      )}
-    >
-      {icon && <span className="shrink-0">{icon}</span>}
-      <span className="truncate">{label}</span>
-    </button>
-  );
-}
-
-function SidebarMenuSeparator() {
-  return <div className="my-1 h-px bg-zinc-100" />;
-}
+import {
+  CLUSTER_TONES,
+  DRAG_MIME,
+  FILE_PAGE_SIZE,
+  indexFolder,
+  type DragMovePayload,
+  type ExplorerFile,
+  type ExplorerScope,
+  type FileCluster,
+  type MovableKind,
+  type SidebarMenuTarget,
+} from "./sidebar/folderIndex";
+import {
+  ExplorerFilePage,
+  ExplorerFileRow,
+  SidebarContextMenu,
+  SidebarMenuItem,
+  SidebarMenuSeparator,
+} from "./sidebar/ExplorerPrimitives";
 
 export const ResearchSidebar = memo(function ResearchSidebar() {
   const fileViewport = useRef<HTMLDivElement>(null);
@@ -578,6 +146,13 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
 
   // Move-to dialog state (accessible alternative to drag & drop)
   const [moveDialog, setMoveDialog] = useState<DragMovePayload | null>(null);
+
+  // Canvas / folder delete confirmation warning (with aggregator impact)
+  const [deleteWarning, setDeleteWarning] = useState<{
+    impact: CanvasDeletionImpact;
+    confirmLabel: string;
+    onConfirm: () => void;
+  } | null>(null);
 
   // Inline create folder/subfolder prompt
   const [creatingFolder, setCreatingFolder] = useState<{
@@ -1864,15 +1439,29 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
                   onClick={() =>
                     runMenuAction(() => {
                       const folderDef = menuTarget.folderDef;
-                      const removeFolder = () => {
-                        deleteVaultFolder(folderDef.id);
-                        toast.info(`Deleted folder "${folderDef.title}"`);
-                      };
-                      if (folderDef.id === activeCaseId) {
-                        queueWorkspaceNavigation("Opening vault…", removeFolder);
-                      } else {
-                        removeFolder();
-                      }
+                      const state = useInvestigationStore.getState();
+                      const impact = analyzeCanvasDeletionImpact(
+                        folderDef.id,
+                        null,
+                        state.cases,
+                        state.sessions
+                      );
+                      setDeleteWarning({
+                        impact,
+                        confirmLabel: "Delete folder",
+                        onConfirm: () => {
+                          setDeleteWarning(null);
+                          const removeFolder = () => {
+                            deleteVaultFolder(folderDef.id);
+                            toast.info(`Deleted folder "${folderDef.title}"`);
+                          };
+                          if (folderDef.id === useInvestigationStore.getState().activeCaseId) {
+                            queueWorkspaceNavigation("Opening vault…", removeFolder);
+                          } else {
+                            removeFolder();
+                          }
+                        },
+                      });
                     })
                   }
                 />
@@ -1968,11 +1557,34 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
               label="Unarchive (restore items)"
               onClick={() =>
                 runMenuAction(() => {
-                  if (menuTarget.rootDef.id !== activeCaseId) {
-                    selectCase(menuTarget.rootDef.id);
+                  const targetRootId = menuTarget.rootDef.id;
+                  const targetArchive = menuTarget.archive;
+                  const state = useInvestigationStore.getState();
+                  const impact = analyzeCanvasDeletionImpact(
+                    targetRootId,
+                    targetArchive.id,
+                    state.cases,
+                    state.sessions
+                  );
+                  const doUnarchive = () => {
+                    if (targetRootId !== useInvestigationStore.getState().activeCaseId) {
+                      selectCase(targetRootId);
+                    }
+                    unarchiveNode(targetArchive.id);
+                    toast.info(`Unarchived "${targetArchive.title}"`);
+                  };
+                  if (impact.brokenIncomingAggregators.length > 0) {
+                    setDeleteWarning({
+                      impact,
+                      confirmLabel: "Unarchive anyway",
+                      onConfirm: () => {
+                        setDeleteWarning(null);
+                        doUnarchive();
+                      },
+                    });
+                  } else {
+                    doUnarchive();
                   }
-                  unarchiveNode(menuTarget.archive.id);
-                  toast.info(`Unarchived "${menuTarget.archive.title}"`);
                 })
               }
             />
@@ -2275,6 +1887,14 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
           )}
         </DialogContent>
       </Dialog>
+
+      <CanvasDeleteWarningDialog
+        open={Boolean(deleteWarning)}
+        impact={deleteWarning?.impact ?? null}
+        confirmLabel={deleteWarning?.confirmLabel}
+        onCancel={() => setDeleteWarning(null)}
+        onConfirm={() => deleteWarning?.onConfirm()}
+      />
     </aside>
   );
 });

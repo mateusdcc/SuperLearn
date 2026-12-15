@@ -1,3 +1,19 @@
+import { ChatSpatialNode, type ChatNodeData } from "./ChatSpatialNode";
+import { getChatResults } from "@/lib/chatContext";
+import { generateChatResponse } from "@/services/chatGeneration";
+import { canScrollHorizontally, getHorizontalWheelDelta } from "@/lib/stackScroll";
+import { type ResearchCanvasAction } from "@/lib/commandActions";
+import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
+import { StackNoteNode, StackRingContext, type StackMember, type StackNoteData } from "./StackNoteNode";
+import { AggregatedSubgoals, countAggregatedSubgoals } from "./AggregatedSubgoals";
+import { collectVaultSubgoalGroups } from "@/lib/noteSubgoals";
+import {
+  analyzeCanvasDeletionImpact,
+  findBrokenAggregators,
+  type CanvasDeletionImpact,
+} from "@/lib/aggregators";
+import { CanvasDeleteWarningDialog } from "@/components/research/CanvasDeleteWarningDialog";
+import { getPdfBounds, getWikipediaChapters, parsePdfRanges } from "@/lib/sourceViews";
 import { navigateWorkspace, readWorkspaceNavigation } from "@/lib/workspaceNavigation";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { shallow } from "zustand/shallow";
@@ -51,7 +67,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { useInvestigationStore } from "@/store/useInvestigationStore";
-import { fetchUrlArticle } from "@/services/tauriBridge";
+import { fetchUrlArticle, isTauriRuntime, readDroppedPdf } from "@/services/tauriBridge";
 import {
   ArchiveNodeModel,
   CanvasImageModel,
@@ -101,6 +117,7 @@ import {
 } from "./CanvasContextMenu";
 import { ResearchOmnibar } from "./ResearchOmnibar";
 import { AiOrganizeDialog } from "./AiOrganizeDialog";
+import { AiCanvasCommandModal } from "./AiCanvasCommandModal";
 import { computeShortestHandles } from "@/lib/shortestHandles";
 import {
   countArchiveTotalItems,
@@ -125,52 +142,35 @@ import {
 } from "@/components/ui/primitives";
 import { cn } from "@/lib/utils";
 
-const nodeTypes = {
-  sectionGroup: GroupSectionNode,
-  browserCard: BrowserArticleNode,
-  noteCard: NoteSpatialNode,
-  goalCard: GoalChecklistNode,
-  flashcardCard: FlashcardStackNode,
-  imageCard: ImageSpatialNode,
-  pdfCard: PdfSpatialNode,
-  symlinkCard: SymlinkSpatialNode,
-  archiveCard: ArchiveSpatialNode,
-};
+import { kernel } from "@/kernel";
+import { bootstrapSuperLearnKernel } from "@/plugins";
+import {
+  EDGE_COLORS,
+  EMPTY_ARCHIVES,
+  EMPTY_FLASHCARDS,
+  EMPTY_GOALS,
+  EMPTY_IMAGES,
+  EMPTY_PDFS,
+  EMPTY_SUBGOALS,
+  EMPTY_SYMLINKS,
+  FIT_BOARD_OPTIONS,
+  KeyHint,
+  LARGE_CANVAS_SIZE,
+  MULTI_SELECTION_KEYS,
+  PRO_OPTIONS,
+  READER_DETAIL_ZOOM,
+  SELECT_MODE_PAN_BUTTONS,
+  ShortcutRow,
+  edgeTypes,
+  isTypingTarget,
+} from "./canvas/constants";
+import { CanvasFlowLayer } from "./canvas/CanvasFlowLayer";
+import { SymlinkDestinationModal } from "./canvas/SymlinkDestinationModal";
+import { SubgoalsHudOverlay } from "./canvas/SubgoalsHudOverlay";
+import { ArchiveBreadcrumbBar } from "./canvas/ArchiveBreadcrumbBar";
 
-const edgeTypes = {
-  semantic: SemanticEdge,
-};
-
-const PRO_OPTIONS = { hideAttribution: true };
-const LARGE_CANVAS_SIZE = 100;
-const READER_DETAIL_ZOOM = 0.55;
-const FIT_BOARD_OPTIONS = { padding: 0.14, includeHiddenNodes: true };
-const SELECT_MODE_PAN_BUTTONS = [1];
-const MULTI_SELECTION_KEYS = ["Shift", "Meta", "Control"];
-const EMPTY_ARCHIVES: ArchiveNodeModel[] = [];
-const EMPTY_GOALS: GoalNodeModel[] = [];
-const EMPTY_FLASHCARDS: FlashcardDeckNodeModel[] = [];
-const EMPTY_IMAGES: CanvasImageModel[] = [];
-const EMPTY_PDFS: PdfNodeModel[] = [];
-const EMPTY_SYMLINKS: SymlinkNodeModel[] = [];
-const EMPTY_SUBGOALS: ResearchSubgoal[] = [];
-
-const EDGE_COLORS: Record<EvidenceEdgeKind, string> = {
-  PROVES: "#18181b",
-  SUPPORTS: "#16a34a",
-  CONTRADICTS: "#dc2626",
-  DERIVES: "#6366f1",
-  CITES: "#2563eb",
-};
-
-function isTypingTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
-  if (target.isContentEditable) return true;
-  if (target.closest(".ProseMirror")) return true;
-  return false;
-}
+bootstrapSuperLearnKernel();
+const nodeTypes = kernel.nodes.getFlowNodeTypes();
 
 function SpatialCanvasInner({ active }: { active: boolean }) {
   const rf = useReactFlow();
@@ -245,10 +245,36 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   const pushNoteFromArchiveOutput = useInvestigationStore(
     (s) => s.pushNoteFromArchiveOutput
   );
+  const session = useInvestigationStore((s) => s.getActiveSession());
+  const createStack = useInvestigationStore((s) => s.createStack);
+  const setStackMember = useInvestigationStore((s) => s.setStackMember);
+  const releaseStackMember = useInvestigationStore((s) => s.removeCardFromStack);
+  const [stackRing, setStackRing] = useState<{ id: string; unlocked: boolean } | null>(null);
+  const stackRingRef = useRef<typeof stackRing>(null);
+  const hoveredStackRef = useRef<string | null>(null);
+  const ringTimerRef = useRef<ReturnType<typeof setTimeout>>();
+  const updateStackRing = useCallback((next: { id: string; unlocked: boolean } | null) => {
+    stackRingRef.current = next;
+    setStackRing(next);
+  }, []);
+  const setRingManually = useCallback((id: string, unlocked: boolean) => {
+    clearTimeout(ringTimerRef.current);
+    updateStackRing({ id, unlocked });
+  }, [updateStackRing]);
+  const [rangePdfId, setRangePdfId] = useState<string | null>(null);
+  const [rangeInput, setRangeInput] = useState("");
+  const [rangeError, setRangeError] = useState(false);
   const storeEdges = useInvestigationStore((s) => s.getActiveSession().edges);
   const cardLayouts = useInvestigationStore(
     (s) => s.getActiveSession().cardLayouts
   );
+  const [unarchiveWarning, setUnarchiveWarning] = useState<{
+    impact: CanvasDeletionImpact;
+    archiveId: string;
+  } | null>(null);
+  const [peekingHidden, setPeekingHidden] = useState(false);
+  const cases = useInvestigationStore((s) => s.cases);
+  const sessions = useInvestigationStore((s) => s.sessions);
   const rootSubgoals = useInvestigationStore(
     (s) => s.getActiveSession().subgoals ?? EMPTY_SUBGOALS
   );
@@ -258,6 +284,17 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   );
   const currentArchiveObj =
     archiveBreadcrumbs[archiveBreadcrumbs.length - 1] || null;
+  const aggregatedSubgoals = useMemo(
+    () => collectVaultSubgoalGroups(cases, sessions, activeCaseId, activeArchiveId),
+    [cases, sessions, activeCaseId, activeArchiveId]
+  );
+  const brokenAggregators = useMemo(
+    () => findBrokenAggregators(cases, sessions),
+    [cases, sessions]
+  );
+  const [aggregatedCount, aggregatedCompleted] = useMemo(
+    () => countAggregatedSubgoals(aggregatedSubgoals), [aggregatedSubgoals]
+  );
   const subgoals = currentArchiveObj
     ? currentArchiveObj.subgoals ?? EMPTY_SUBGOALS
     : rootSubgoals;
@@ -278,6 +315,9 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   const appSettings = useInvestigationStore((s) => s.appSettings);
   const setSettingsOpen = useInvestigationStore((s) => s.setSettingsOpen);
   const setAiOrganizeOpen = useInvestigationStore((s) => s.setAiOrganizeOpen);
+  const setAiCanvasCommandOpen = useInvestigationStore(
+    (s) => s.setAiCanvasCommandOpen
+  );
   const setSelectedItem = useInvestigationStore((s) => s.setSelectedItem);
   const setOmnibarOpen = useInvestigationStore((s) => s.setOmnibarOpen);
   const subgoalsHudOpen = useInvestigationStore((s) => s.subgoalsHudOpen);
@@ -326,6 +366,8 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   const removeStackedWebEntry = useInvestigationStore(
     (s) => s.removeStackedWebEntry
   );
+  const cycleChatResult = useInvestigationStore((s) => s.cycleChatResult);
+  const deleteChatResult = useInvestigationStore((s) => s.deleteChatResult);
 
   const createGoalNode = useInvestigationStore((s) => s.createGoalNode);
   const updateGoalNodeTitle = useInvestigationStore(
@@ -360,6 +402,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   const updateCardLayout = useInvestigationStore((s) => s.updateCardLayout);
   const cycleCardColor = useInvestigationStore((s) => s.cycleCardColor);
   const setCardColor = useInvestigationStore((s) => s.setCardColor);
+  const setNodesHidden = useInvestigationStore((s) => s.setNodesHidden);
   const createGroupFromSelection = useInvestigationStore(
     (s) => s.createGroupFromSelection
   );
@@ -390,10 +433,6 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   const [contextMenu, setContextMenu] = useState<ContextMenuTarget | null>(
     null
   );
-  const [expandedHudAnswerIds, setExpandedHudAnswerIds] = useState<
-    Record<string, boolean>
-  >({});
-  const [hudNewSubgoal, setHudNewSubgoal] = useState("");
   const dragStartPosRef = useRef<Map<string, { x: number; y: number }>>(
     new Map()
   );
@@ -408,16 +447,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
             current.getActiveSession().workspaceMode !== "canvas") return;
         const node = rf.getNode(nodeId);
         if (!node) return;
-        const absX =
-          node.position.x +
-          (node.parentId
-            ? rf.getNode(node.parentId)?.position.x || 0
-            : 0);
-        const absY =
-          node.position.y +
-          (node.parentId
-            ? rf.getNode(node.parentId)?.position.y || 0
-            : 0);
+        const { x: absX, y: absY } = rf.getInternalNode(nodeId)?.internals.positionAbsolute ?? node.position;
         const w = (node.style?.width as number) || 380;
         const h = (node.style?.height as number) || 320;
         rf.setCenter(absX + w / 2, absY + h / 2, {
@@ -604,10 +634,13 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   );
 
   const handleExtractQuote = useCallback(
-    (sourceId: string, quoteText: string) => {
-      const created = extractQuoteToNote(sourceId, quoteText);
-      toast.success(`Extracted note "${created.title}"`);
-      focusNodeInViewport(created.id);
+    (sourceId: string, quoteText: string, seeLater?: boolean) => {
+      const created = extractQuoteToNote(sourceId, quoteText, seeLater);
+      if (seeLater) toast.success("Saved for later in Subgoals");
+      else {
+        toast.success(`Extracted note "${created.title}"`);
+        focusNodeInViewport(created.id);
+      }
     },
     [extractQuoteToNote, focusNodeInViewport]
   );
@@ -723,10 +756,31 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
 
   const handleDeleteSource = useCallback(
     (id: string) => {
+      const isChat = Boolean(
+        useInvestigationStore
+          .getState()
+          .getActiveSession()
+          .sources.find((s) => s.id === id)?.chat
+      );
       removeSource(id);
-      toast.info("Removed browser card");
+      toast.info(isChat ? "Removed Chat node" : "Removed browser card");
     },
     [removeSource]
+  );
+
+  const handleCycleChatResult = useCallback(
+    (sourceId: string, deltaOrIndex: number, absolute = false) => {
+      cycleChatResult(sourceId, deltaOrIndex, absolute);
+    },
+    [cycleChatResult]
+  );
+
+  const handleDeleteChatResult = useCallback(
+    (sourceId: string, resultId?: string) => {
+      deleteChatResult(sourceId, resultId);
+      toast.info("Deleted AI result");
+    },
+    [deleteChatResult]
   );
 
   const handleCycleWebStack = useCallback(
@@ -886,6 +940,17 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
 
   const handleUnarchive = useCallback(
     (archiveId: string) => {
+      const state = useInvestigationStore.getState();
+      const impact = analyzeCanvasDeletionImpact(
+        state.activeCaseId,
+        archiveId,
+        state.cases,
+        state.sessions
+      );
+      if (impact.brokenIncomingAggregators.length > 0) {
+        setUnarchiveWarning({ impact, archiveId });
+        return;
+      }
       unarchiveNode(archiveId);
       toast.info("Unarchived folder — restored items to canvas");
     },
@@ -912,6 +977,171 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   );
 
   // Derive canonical nodes from Zustand store (filtered by active archive scope!)
+  const stackItems = useMemo(() => {
+    const titles = new Map<string, string>();
+    for (const item of [...sources, ...notes, ...goals, ...flashcards, ...images, ...pdfs, ...archives]) {
+      titles.set(item.id, item.title);
+    }
+    for (const link of symlinks) titles.set(link.id, link.alias || titles.get(link.targetId) || "Linked card");
+    return new Map(archives.filter((archive) => archive.stack).map((archive) => [
+      archive.id,
+      archive.memberIds.flatMap((id): StackMember[] => id !== archive.stack?.originalId && titles.has(id)
+        ? [{ id, title: titles.get(id)!, hidden: Boolean(cardLayouts[id]?.hideStackOutput) }] : []),
+    ]));
+  }, [sources, notes, goals, flashcards, images, pdfs, archives, symlinks, cardLayouts]);
+
+  const lastStackWheel = useRef({ id: "", time: 0 });
+  useEffect(() => {
+    const root = canvasRootRef.current;
+    if (!root || !active) return;
+
+    const flip = (target: Element, delta: number) => {
+      const stackId = target.closest<HTMLElement>("[data-stack-id]")?.dataset.stackId
+        ?? target.closest<HTMLElement>("[data-stack-parent]")?.dataset.stackParent;
+      const members = stackId ? stackItems.get(stackId) : undefined;
+      if (!stackId || !members || members.length < 2) return false;
+      const now = performance.now();
+      if (lastStackWheel.current.id !== stackId || now - lastStackWheel.current.time > 280) {
+        const stack = useInvestigationStore.getState().getActiveSession().archives.find(({ id }) => id === stackId);
+        const index = Math.max(0, members.findIndex(({ id }) => id === stack?.stack?.activeMemberId));
+        setStackMember(stackId, members[(index + Math.sign(delta) + members.length) % members.length].id);
+      }
+      lastStackWheel.current = { id: stackId, time: now };
+      return true;
+    };
+
+    const onWheel = (event: WheelEvent) => {
+      if (!(event.target instanceof Element) || isDraggingRef.current ||
+          marqueeDraggingRef.current || event.ctrlKey || event.metaKey) return;
+      const card = event.target.closest("[data-stack-parent]");
+      const header = event.target.closest("[data-stack-header]");
+      const horizontal = getHorizontalWheelDelta(event);
+      const delta = horizontal || (header ? event.deltaY : 0);
+      if (!delta || (!header && !card && !event.target.closest("[data-stack-id]"))) return;
+      if (horizontal && canScrollHorizontally(event.target, card, horizontal)) {
+        event.stopPropagation();
+        return;
+      }
+      if (flip(event.target, delta)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+
+    const onFrameEdge = (event: Event) => {
+      if (event.target instanceof HTMLIFrameElement && event.target.closest("[data-stack-parent]")) {
+        const direction = (event as CustomEvent<number>).detail;
+        if (direction === -1 || direction === 1) flip(event.target, direction);
+      }
+    };
+
+    root.addEventListener("wheel", onWheel, { passive: false, capture: true });
+    root.addEventListener("superlearn:frame-scroll-edge", onFrameEdge);
+    return () => {
+      root.removeEventListener("wheel", onWheel, true);
+      root.removeEventListener("superlearn:frame-scroll-edge", onFrameEdge);
+    };
+  }, [active, setStackMember, stackItems]);
+
+  const jumpToSubgoalNote = useCallback(
+    (id: string, sourceCaseId?: string, openInfo?: boolean) => {
+      const state = useInvestigationStore.getState();
+      const targetCaseId = sourceCaseId || state.activeCaseId;
+      const targetSession =
+        state.sessions[targetCaseId] || state.getActiveSession();
+      const targetArchives = targetSession?.archives || [];
+      const targetStackIds = new Set(
+        targetArchives.filter((a) => a.stack).map((a) => a.id)
+      );
+      let focusId = id;
+      let owner = getCardOwnerArchiveId(id, targetArchives);
+      const seen = new Set<string>();
+      const stackMembersToActivate: Array<{ stackId: string; memberId: string }> =
+        [];
+      while (owner && !seen.has(owner) && targetStackIds.has(owner)) {
+        seen.add(owner);
+        stackMembersToActivate.push({ stackId: owner, memberId: focusId });
+        focusId = owner;
+        owner = getCardOwnerArchiveId(owner, targetArchives);
+      }
+      navigateWorkspace(
+        { caseId: targetCaseId, archiveId: owner, mode: "canvas" },
+        () => {
+          const fresh = useInvestigationStore.getState();
+          for (const entry of stackMembersToActivate) {
+            fresh.setStackMember(entry.stackId, entry.memberId);
+          }
+          fresh.setSelectedCanvasIds([focusId]);
+          if (openInfo) {
+            fresh.setSelectedItem({ type: "note", id });
+            fresh.setRightPanelOpen(true);
+            requestAnimationFrame(() =>
+              window.dispatchEvent(
+                new CustomEvent("superlearn:note-info", { detail: id })
+              )
+            );
+          }
+          focusNodeInViewport(focusId);
+        }
+      );
+    },
+    [focusNodeInViewport]
+  );
+
+  const stackAtPointer = (x: number, y: number, draggedId: string) =>
+    document.elementsFromPoint(x, y).map((element) =>
+      element.closest<HTMLElement>("[data-stack-id]")?.dataset.stackId).find((id) => id && id !== draggedId);
+
+  useEffect(() => {
+    if (!active) {
+      setPeekingHidden(false);
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Meta" && !isTypingTarget(e.target)) {
+        setPeekingHidden(true);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === "Meta" || !e.metaKey) {
+        setPeekingHidden(false);
+      }
+    };
+    const onBlur = () => setPeekingHidden(false);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [active]);
+
+  const contextMenuPinnedNodeId =
+    contextMenu && "nodeId" in contextMenu ? contextMenu.nodeId : null;
+
+  const hiddenCountOnCanvas = useMemo(() => {
+    const visibleIds = getVisibleCardIdSet(
+      {
+        sources,
+        notes,
+        goals,
+        flashcards,
+        images,
+        pdfs,
+        symlinks,
+        archives,
+      } as Parameters<typeof getVisibleCardIdSet>[0],
+      activeArchiveId
+    );
+    let count = 0;
+    for (const id of visibleIds) {
+      if (cardLayouts?.[id]?.hidden) count++;
+    }
+    return count;
+  }, [sources, notes, goals, flashcards, images, pdfs, symlinks, archives, activeArchiveId, cardLayouts]);
+
   const storeNodes = useMemo<Node[]>(() => {
     const out: Node[] = [];
     const layouts = cardLayouts || {};
@@ -932,6 +1162,18 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       activeArchiveId
     );
     const archiveIdSet = new Set(archives.map((a) => a.id));
+    const archiveById = new Map(archives.map((archive) => [archive.id, archive]));
+    const activeMembers = new Map<string, string>();
+    // Set iteration visits newly added children, including nested stacks.
+    for (const id of visibleIds) {
+      const items = stackItems.get(id);
+      if (!items?.length) continue;
+      const active = items.find((member) => member.id === archiveById.get(id)?.stack?.activeMemberId) ?? items[0];
+      if (!visibleIds.has(active.id)) {
+        visibleIds.add(active.id);
+        activeMembers.set(active.id, id);
+      }
+    }
 
     const memberCounts = new Map<string, number>();
     for (const id of visibleIds) {
@@ -974,6 +1216,54 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         l.groupId && groupIds.has(l.groupId)
           ? l.groupId
           : undefined;
+      const sharedSourceData: BrowserNodeData = {
+        source: src,
+        color: l.color,
+        collapsed: l.collapsed,
+        viewMode: l.viewMode || "reader",
+        notePanelOpen: Boolean(l.notePanelOpen),
+        isConnectSource: connectFromCardId === src.id,
+        spawningLinkUrl: spawningForCardId === src.id ? src.url : null,
+        onSpawnLink: handleSpawnLink,
+        onExtractQuote: handleExtractQuote,
+        onAddHighlight: handleAddHighlight,
+        onRemoveHighlight: handleRemoveHighlight,
+        onOpenInspector: handleOpenSourceInspector,
+        onToggleCollapse: handleToggleCollapse,
+        onToggleViewMode: handleToggleViewMode,
+        onToggleNotePanel: handleToggleSourceNotePanel,
+        onUpdateSourceNote: handleUpdateSourceNote,
+        onPromoteSourceNote: handlePromoteSourceNote,
+        onCycleColor: cycleCardColor,
+        onDelete: handleDeleteSource,
+        onCycleWebStack: handleCycleWebStack,
+        onRemoveWebStackEntry: handleRemoveWebStackEntry,
+        onAddMoreSentences: handleAddMoreSentences,
+      };
+      if (src.chat) {
+        out.push({
+          id: src.id,
+          type: "chatCard",
+          parentId: validParent,
+          position: { x: l.x, y: l.y },
+          selected: selectedIds.has(src.id),
+          style: {
+            width: l.width,
+            height: l.collapsed ? 86 : l.height,
+            zIndex: selectedIds.has(src.id)
+              ? 25
+              : l.notePanelOpen
+              ? 15
+              : 10,
+          },
+          data: {
+            ...sharedSourceData,
+            onCycleChatResult: handleCycleChatResult,
+            onDeleteChatResult: handleDeleteChatResult,
+          } as ChatNodeData,
+        });
+        continue;
+      }
       out.push({
         id: src.id,
         type: "browserCard",
@@ -989,30 +1279,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
             ? 15
             : 10,
         },
-        data: {
-          source: src,
-          color: l.color,
-          collapsed: l.collapsed,
-          viewMode: l.viewMode || "reader",
-          notePanelOpen: Boolean(l.notePanelOpen),
-          isConnectSource: connectFromCardId === src.id,
-          spawningLinkUrl: spawningForCardId === src.id ? src.url : null,
-          onSpawnLink: handleSpawnLink,
-          onExtractQuote: handleExtractQuote,
-          onAddHighlight: handleAddHighlight,
-          onRemoveHighlight: handleRemoveHighlight,
-          onOpenInspector: handleOpenSourceInspector,
-          onToggleCollapse: handleToggleCollapse,
-          onToggleViewMode: handleToggleViewMode,
-          onToggleNotePanel: handleToggleSourceNotePanel,
-          onUpdateSourceNote: handleUpdateSourceNote,
-          onPromoteSourceNote: handlePromoteSourceNote,
-          onCycleColor: cycleCardColor,
-          onDelete: handleDeleteSource,
-          onCycleWebStack: handleCycleWebStack,
-          onRemoveWebStackEntry: handleRemoveWebStackEntry,
-          onAddMoreSentences: handleAddMoreSentences,
-        } as BrowserNodeData,
+        data: sharedSourceData,
       });
     }
 
@@ -1267,6 +1534,18 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         l.groupId && groupIds.has(l.groupId)
           ? l.groupId
           : undefined;
+      if (arch.stack) {
+        const members = stackItems.get(arch.id) ?? [];
+        const activeId = members.find(({ id }) => id === arch.stack?.activeMemberId)?.id ?? members[0]?.id;
+        const selected = selectedIds.has(arch.id);
+        out.push({
+          id: arch.id, type: "stackCard", parentId: validParent, position: { x: l.x, y: l.y }, selected,
+          style: { width: l.width, height: l.height, zIndex: selected ? 22 : 12 },
+          data: { stack: arch, members, activeId,
+            onLock: setRingManually, onSelect: setStackMember, onRelease: releaseStackMember } as StackNoteData,
+        });
+        continue;
+      }
       const resolved = resolveArchiveOutputs(arch.id, archives, true);
       const totalItemCount = countArchiveTotalItems(arch.id, archives);
       const nestedFolderCount = arch.memberIds.filter((id) =>
@@ -1307,8 +1586,51 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       });
     }
 
-    return out;
+    const byId = new Map(out.map((node) => [node.id, node]));
+    const isNodeHidden = (nodeId: string) => Boolean(layouts[nodeId]?.hidden);
+    const shouldRenderNode = (nodeId: string): boolean => {
+      if (isNodeHidden(nodeId) && !peekingHidden && nodeId !== contextMenuPinnedNodeId) {
+        return false;
+      }
+      const stackId = activeMembers.get(nodeId);
+      if (stackId && !shouldRenderNode(stackId)) return false;
+      return true;
+    };
+    const sorted: Node[] = [];
+    const added = new Set<string>();
+    const add = (node: Node) => {
+      if (added.has(node.id)) return;
+      if (!shouldRenderNode(node.id)) return;
+      added.add(node.id);
+      const stackId = activeMembers.get(node.id);
+      const parent = stackId ? byId.get(stackId) : undefined;
+      if (parent) {
+        add(parent);
+        node.parentId = parent.id;
+        node.position = { x: 12, y: 56 };
+        node.domAttributes = { ...node.domAttributes, "data-stack-parent": parent.id } as typeof node.domAttributes;
+        node.draggable = false;
+        node.className = node.type === "stackCard" ? "nested-stack-member" : "stack-member";
+        node.style = {
+          width: Math.max(200, Number(parent.style?.width) - 32),
+          height: Math.max(170, Number(parent.style?.height) - 105),
+          zIndex: Number(parent.style?.zIndex ?? 12) + 1,
+        };
+      }
+      if (isNodeHidden(node.id)) {
+        node.domAttributes = {
+          ...node.domAttributes,
+          "data-hidden-node": "true",
+        } as typeof node.domAttributes;
+      }
+      sorted.push(node);
+    };
+    out.forEach(add);
+    return sorted;
   }, [
+    peekingHidden,
+    contextMenuPinnedNodeId,
+    stackItems, setStackMember, setRingManually, releaseStackMember,
     groups,
     sources,
     notes,
@@ -1348,6 +1670,8 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     handleUpdateSourceNote,
     handlePromoteSourceNote,
     handleDeleteSource,
+    handleCycleChatResult,
+    handleDeleteChatResult,
     handleCycleWebStack,
     handleRemoveWebStackEntry,
     handleAddMoreSentences,
@@ -1391,7 +1715,12 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     marqueeDraggingRef.current = false;
     canvasRootRef.current?.removeAttribute("data-marquee-dragging");
     setContextMenu(null);
-  }, [scope, active]);
+    setRangePdfId(null);
+    clearTimeout(ringTimerRef.current);
+    hoveredStackRef.current = null;
+    updateStackRing(null);
+    return () => clearTimeout(ringTimerRef.current);
+  }, [scope, active, updateStackRing]);
 
   useLayoutEffect(() => {
     const root = canvasRootRef.current;
@@ -1460,6 +1789,14 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     setEditingEdgeId(null);
   }, []);
 
+  const stackParentByCard = useMemo(() => {
+    const parents = new Map<string, string>();
+    for (const archive of archives) {
+      if (archive.stack) for (const id of archive.memberIds) parents.set(id, archive.id);
+    }
+    return parents;
+  }, [archives]);
+
   // Keep untouched edge props stable while rerouting edges attached to moving nodes.
   const getEdges = useMemo(() => {
     const cache = new Map<string, { nodes: readonly (Node | undefined)[]; edge: Edge }>();
@@ -1474,10 +1811,22 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
 
     return (liveNodes: Node[]): Edge[] => {
       const nodeMap = new Map(liveNodes.map((node) => [node.id, node]));
+      function resolveEndpoint(id: string) {
+        let root = id;
+        let member: string | undefined;
+        const seen = new Set<string>();
+        while (stackParentByCard.has(root) && !seen.has(root)) {
+          seen.add(root);
+          member = root;
+          root = stackParentByCard.get(root)!;
+        }
+        const stack = member ? nodeMap.get(root) : undefined;
+        return stack ? { node: stack, member } : { node: nodeMap.get(id) };
+      }
       return storeEdges.flatMap((e) => {
-        const source = nodeMap.get(e.source);
-        const target = nodeMap.get(e.target);
-        if (!source || !target) return [];
+        const { node: source, member: sourceMember } = resolveEndpoint(e.source);
+        const { node: target, member: targetMember } = resolveEndpoint(e.target);
+        if (!source || !target || (source.id === target.id && (sourceMember || targetMember))) return [];
         const sourceParent = source.parentId ? nodeMap.get(source.parentId) : undefined;
         const targetParent = target.parentId ? nodeMap.get(target.parentId) : undefined;
         const nodes = [source, target, sourceParent, targetParent];
@@ -1488,7 +1837,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
 
         const sRect = resolveRect(source, sourceParent);
         const tRect = resolveRect(target, targetParent);
-        const best =
+        const handles =
           !e.manualHandles && appSettings.shortestSideArrows && sRect && tRect
             ? computeShortestHandles(sRect, tRect, e.sourceHandle, e.targetHandle)
             : {
@@ -1496,13 +1845,22 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
                 targetHandle: e.targetHandle || "left",
               };
 
+        const sourceOutputs = source.type === "stackCard" ? (source.data as StackNoteData).members : [];
+        const outputId = sourceMember ?? (e.sourceHandle?.startsWith("stack-") ? e.sourceHandle.slice(6) : undefined);
+        const best = {
+          sourceHandle: outputId
+            ? sourceOutputs.some(({ id, hidden }) => id === outputId && !hidden) ? `stack-${outputId}` : "right"
+            : source.type === "stackCard" ? "right" : handles.sourceHandle,
+          targetHandle: target.type === "stackCard" ? "left" : handles.targetHandle,
+        };
+
         const color = EDGE_COLORS[e.kind] || "#71717a";
         const isSelected = selectedEdgeId === e.id;
         const edge: Edge = {
           id: e.id,
           type: "semantic",
-          source: e.source,
-          target: e.target,
+          source: source.id,
+          target: target.id,
           sourceHandle: best.sourceHandle,
           targetHandle: best.targetHandle,
           selected: isSelected,
@@ -1536,6 +1894,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     };
   }, [
     scope,
+    stackParentByCard,
     storeEdges,
     appSettings.shortestSideArrows,
     selectedEdgeId,
@@ -1582,7 +1941,19 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       .map(({ id, position }) => [id, { ...position }]));
   }, []);
 
-  const onNodeDragStop = useCallback<OnNodeDrag>((_, node, nodes) => {
+  const onNodeDrag = useCallback<OnNodeDrag>((event, node, nodes) => {
+    if (node.type === "sectionGroup" || nodes.length > 1) return;
+    const pointer = "touches" in event ? event.touches[0] : event;
+    if (!pointer) return;
+    const id = stackAtPointer(pointer.clientX, pointer.clientY, node.id) ?? null;
+    if (id === hoveredStackRef.current) return;
+    if (hoveredStackRef.current === stackRingRef.current?.id) updateStackRing(null);
+    hoveredStackRef.current = id;
+    clearTimeout(ringTimerRef.current);
+    if (id) ringTimerRef.current = setTimeout(() => updateStackRing({ id, unlocked: true }), 500);
+  }, [updateStackRing]);
+
+  const onNodeDragStop = useCallback<OnNodeDrag>((event, node, nodes) => {
     isDraggingRef.current = false;
     const dragged = nodes.length ? nodes : [node];
     const moves = dragged.flatMap(({ id, position }) => {
@@ -1592,13 +1963,26 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         : [];
     });
     dragStartPosRef.current.clear();
+    clearTimeout(ringTimerRef.current);
+    const hoveredId = hoveredStackRef.current;
+    hoveredStackRef.current = null;
+    const pointer = "changedTouches" in event ? event.changedTouches[0] : event;
+    const stackId = pointer ? stackAtPointer(pointer.clientX, pointer.clientY, node.id) : hoveredId;
+    const ring = stackRingRef.current;
+    const state = useInvestigationStore.getState();
+    const unlocked = stackId && (ring?.id === stackId ? ring.unlocked : state.selectedCanvasIds.includes(stackId));
+    if (unlocked && dragged.length === 1 && node.type !== "sectionGroup" && state.addCardToStack(stackId, node.id)) {
+      updateStackRing({ id: stackId, unlocked: true });
+      ringTimerRef.current = setTimeout(() => updateStackRing(null), 1000);
+      return;
+    }
+    if (hoveredId) updateStackRing(null);
 
     if (moves.length !== 1 || dragged.length !== 1 || node.type === "sectionGroup") {
       moveCanvasItems(moves);
       return;
     }
 
-    const state = useInvestigationStore.getState();
     const groups = state.getActiveSession().groups.filter(
       (group) => (group.archiveId ?? null) === state.activeArchiveId
     );
@@ -1610,7 +1994,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       centerY >= group.y && centerY <= group.y + group.height
     );
     moveCanvasItems(moves, { id: target?.id });
-  }, [moveCanvasItems]);
+  }, [moveCanvasItems, updateStackRing]);
 
   const onConnect = useCallback(
     (connection: Connection) => {
@@ -1633,13 +2017,14 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     (_: React.MouseEvent, node: Node) => {
       setContextMenu(null);
       setSelectedEdgeId(null);
+      updateStackRing(null);
       if (connectFromCardId && connectFromCardId !== node.id) {
         addEvidenceEdge(connectFromCardId, node.id, "SUPPORTS", "links");
         setConnectFromCardId(null);
         toast.success("Linked cards");
       }
     },
-    [connectFromCardId, addEvidenceEdge, setConnectFromCardId]
+    [connectFromCardId, addEvidenceEdge, setConnectFromCardId, updateStackRing]
   );
 
   // ========================================================
@@ -1704,7 +2089,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
           y: e.clientY,
           groupId: node.id,
         });
-      } else if (node.type === "browserCard") {
+      } else if (node.type === "browserCard" || node.type === "chatCard") {
         setContextMenu({
           kind: "browser",
           x: e.clientX,
@@ -1753,7 +2138,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
           y: e.clientY,
           nodeId: node.id,
         });
-      } else if (node.type === "archiveCard") {
+      } else if (node.type === "archiveCard" || node.type === "stackCard") {
         setContextMenu({
           kind: "archive",
           x: e.clientX,
@@ -1817,6 +2202,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         toast.success(`Created section "${grp.title}"`);
       },
       onOpenAiOrganize: () => setAiOrganizeOpen(true),
+      onOpenAiCanvasCommand: () => setAiCanvasCommandOpen(true),
       onForceArrange: () => {
         forceArrangeCanvas();
         fitCanvasAfterChange();
@@ -1933,6 +2319,14 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       onSetColor: (ids, color) => {
         for (const id of ids) setCardColor(id, color);
       },
+      onSetNodesHidden: (ids, hidden) => {
+        setNodesHidden(ids, hidden);
+        toast.info(
+          hidden
+            ? `Hid ${ids.length === 1 ? "node" : `${ids.length} nodes`} — hold ⌘ to peek`
+            : `Unhid ${ids.length === 1 ? "node" : `${ids.length} nodes`}`
+        );
+      },
       onToggleCollapse: (nodeId) => handleToggleCollapse(nodeId),
       onZoomToNode: (nodeId) => focusNodeInViewport(nodeId),
       onDuplicateNote: (noteId) => {
@@ -2047,7 +2441,23 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         }
         const l = s.cardLayouts[nodeId];
         const src = s.sources.find((x) => x.id === nodeId);
+        const pdf = s.pdfs.find((item) => item.id === nodeId);
         return {
+          aggregator: Boolean(s.notes.find((item) => item.id === nodeId)?.subgoalAggregator),
+          isChat: Boolean(src?.chat),
+          chatResultCount: src?.chat ? getChatResults(src).length : undefined,
+          hasOriginalUrl: Boolean(src?.url),
+          hasWebFrame: Boolean(src?.url && !src.aiDescription && (!src.sectionView || src.sectionView.showFull)),
+          canSplitWikipedia: src?.sourceKind === "wikipedia" && !src.sectionView,
+          isWikiSection: Boolean(src?.sectionView),
+          wikiFull: src?.sectionView?.showFull,
+          hasPdf: Boolean(pdf?.src),
+          isPdfRange: Boolean(pdf?.pageRange),
+          pdfFull: pdf?.showFullDocument,
+          hideStackOutput: l?.hideStackOutput,
+          hidden: Boolean(l?.hidden),
+          isStack: s.archives.some((item) => item.id === nodeId && item.stack),
+          stackMember: s.archives.some((item) => item.stack && item.memberIds.includes(nodeId)),
           inGroup: Boolean(l?.groupId),
           collapsed: Boolean(l?.collapsed),
           color: l?.color || "white",
@@ -2086,6 +2496,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       appSettings.hotkeys.toggleCursor,
       setSettingsOpen,
       setAiOrganizeOpen,
+      setAiCanvasCommandOpen,
       undo,
       redo,
       historyPastLen,
@@ -2205,6 +2616,227 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     },
     [activeVaultPath, createPdfNode, focusNodeInViewport, getViewportCenterPos]
   );
+
+  useEffect(() => {
+    if (!active || !isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/webview").then(({ getCurrentWebview }) =>
+      getCurrentWebview().onDragDropEvent(({ payload }) => {
+      if (disposed || payload.type !== "drop") return;
+      const x = payload.position.x / window.devicePixelRatio;
+      const y = payload.position.y / window.devicePixelRatio;
+      const rect = canvasRootRef.current?.getBoundingClientRect();
+      if (!rect || x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom) return;
+      const paths = payload.paths.filter((path) => /\.pdf$/i.test(path));
+      if (!paths.length) return;
+      const dropScope = activeViewportScope.current;
+      const pos = rf.screenToFlowPosition({ x, y });
+      void Promise.allSettled(paths.map(readDroppedPdf)).then((results) => {
+        if (disposed || activeViewportScope.current !== dropScope) return;
+        const files = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+        if (files.length < paths.length) toast.error("Could not read one or more dropped PDFs");
+        if (files.length) void addPdfFilesToCanvas(files, { x: Math.round(pos.x - 220), y: Math.round(pos.y - 260) });
+      });
+    })).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    }).catch(() => toast.error("Could not enable Finder PDF drops"));
+    return () => { disposed = true; unlisten?.(); };
+  }, [active, addPdfFilesToCanvas, rf]);
+
+  const finishStackCreation = useCallback((id: string) => {
+    setRightPanelOpen(false);
+    focusNodeInViewport(id);
+  }, [focusNodeInViewport, setRightPanelOpen]);
+
+  useEffect(() => {
+    if (!active) return;
+    function onAction(event: Event) {
+      const { action, nodeId, position, prompt } = (event as CustomEvent<{
+        action: ResearchCanvasAction; nodeId?: string; position?: { x: number; y: number }; prompt?: string;
+      }>).detail;
+      const state = useInvestigationStore.getState();
+      const id = nodeId ?? state.selectedCanvasIds[0] ?? state.selectedItem?.id;
+      const current = state.getActiveSession();
+
+      if (action === "newChat") {
+        const chat = state.createChatNode(position ?? getViewportCenterPos(430, 180));
+        state.setRightPanelOpen(false);
+        state.setSelectedCanvasIds([chat.id]);
+        focusNodeInViewport(chat.id);
+        return;
+      }
+      if (action === "newStack") {
+        const stack = createStack(position ?? getViewportCenterPos(480, 440));
+        if (stack) finishStackCreation(stack.id);
+        return;
+      }
+      if (!id) {
+        toast.info("Select a canvas card first");
+        return;
+      }
+      const source = current.sources.find((item) => item.id === id);
+      const note = current.notes.find((item) => item.id === id);
+      const pdf = current.pdfs.find((item) => item.id === id);
+      const owner = current.archives.find((item) => item.stack && item.memberIds.includes(id));
+      const stackId = stackItems.has(id) ? id : owner?.id;
+      const stack = stackId ? current.archives.find((item) => item.id === stackId) : undefined;
+      const memberIds = stackId ? (stackItems.get(stackId) ?? []).map((item) => item.id) : [];
+      const activeIndex = Math.max(0, memberIds.indexOf(stack?.stack?.activeMemberId ?? ""));
+      switch (action) {
+        case "sendChatPrompt": {
+          if (!source?.chat) return void toast.info("Select a Chat node first");
+          const currentInput = document.querySelector<HTMLTextAreaElement>(`[data-testid="chat-node-${id}"] textarea`);
+          const text = prompt ?? currentInput?.value ?? source.chat.prompt;
+          if (text.trim()) {
+            const layout = current.cardLayouts[id];
+            if (!source.chat.prompt && layout && layout.height < 315) state.updateCardLayout(id, { height: 380 });
+            void generateChatResponse(id, text);
+          } else {
+            currentInput?.focus();
+          }
+          break;
+        }
+        case "editChatPrompt":
+          if (source?.chat) window.dispatchEvent(new CustomEvent("superlearn:edit-chat", { detail: id }));
+          break;
+        case "previousChatResult":
+          if (!source?.chat) return void toast.info("Select a Chat node first");
+          if (getChatResults(source).length > 1) state.cycleChatResult(id, -1);
+          break;
+        case "nextChatResult":
+          if (!source?.chat) return void toast.info("Select a Chat node first");
+          if (getChatResults(source).length > 1) state.cycleChatResult(id, 1);
+          break;
+        case "deleteChatResult":
+          if (!source?.chat) return void toast.info("Select a Chat node first");
+          if (getChatResults(source).length <= 1) {
+            return void toast.info("A Chat node needs more than one result to delete one");
+          }
+          state.deleteChatResult(id);
+          toast.info("Deleted AI result");
+          break;
+        case "cropWebFrame":
+          if (!source?.url || source.aiDescription || (source.sectionView && !source.sectionView.showFull)) {
+            return void toast.info("Open a live web page to crop it");
+          }
+          if (current.cardLayouts[id]?.viewMode !== "live" || current.cardLayouts[id]?.collapsed) {
+            state.updateCardLayout(id, { viewMode: "live", collapsed: false });
+          }
+          requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("superlearn:crop-web", { detail: id })));
+          break;
+
+        case "toggleSubgoalAggregator":
+          if (!note) return void toast.info("Select a note first");
+          state.configureSubgoalAggregator(id, note.subgoalAggregator ? undefined : {});
+          if (!note.subgoalAggregator) state.setSubgoalsHudOpen(true);
+          break;
+        case "subgoalNoteMetadata":
+          if (!note) return void toast.info("Select a note first");
+          state.setSelectedItem({ type: "note", id });
+          state.setRightPanelOpen(true);
+          requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("superlearn:note-info", { detail: id })));
+          break;
+        case "saveQuoteForLater":
+          if (!source) return void toast.info("Select a web source first");
+          handleExtractQuote(id, window.getSelection()?.toString().trim() || source.excerpt, true);
+          break;
+        case "splitWikipedia": {
+          if (source?.sourceKind !== "wikipedia" || source.sectionView) return;
+          const savedChapters = getWikipediaChapters(source);
+          const pos = getViewportCenterPos();
+          if (source.wikiComplete || (source.markdown.length < 13_000 && savedChapters.length > 0)) {
+            const created = createStack(pos, { kind: "wikipedia", id });
+            if (created) finishStackCreation(created.id);
+            else toast.info("This article has no chapters to split");
+            break;
+          }
+          const toastId = toast.loading("Checking the original Wikipedia article for chapters…");
+          const startScope = activeViewportScope.current;
+          void fetchUrlArticle(source.url).catch(() => undefined).then((refreshed) => {
+            toast.dismiss(toastId);
+            if (activeViewportScope.current !== startScope) return;
+            const created = createStack(pos, { kind: "wikipedia", id, refreshed })
+              ?? createStack(pos, { kind: "wikipedia", id });
+            if (created) finishStackCreation(created.id);
+            else toast.info("No chapter headings are available for this Wikipedia note");
+          });
+          break;
+        }
+        case "toggleArticleSection":
+          state.toggleSourceSection(id);
+          break;
+        case "splitPdf": {
+          if (!pdf?.src) return void toast.info("Select a loaded PDF first");
+          const { start, end } = getPdfBounds(pdf);
+          const page = Math.max(start, Math.min(end, pdf.currentPage));
+          if (start === end) {
+            setRangePdfId(id);
+            setRangeInput(`${start}-${end}`);
+            setRangeError(false);
+            return;
+          }
+          const splitAt = Math.max(start + 1, page);
+          const created = createStack(getViewportCenterPos(), { kind: "pdf", id, ranges: [
+            { start, end: splitAt - 1 }, { start: splitAt, end },
+          ] });
+          if (created) finishStackCreation(created.id);
+          break;
+        }
+        case "splitPdfRanges":
+          if (!pdf?.src) return void toast.info("Select a loaded PDF first");
+          setRangePdfId(id);
+          setRangeInput("");
+          setRangeError(false);
+          break;
+        case "toggleFullPdf":
+          if (pdf?.pageRange) state.updatePdfNode(id, {
+            showFullDocument: !pdf.showFullDocument,
+            currentPage: pdf.showFullDocument
+              ? Math.max(pdf.pageRange.start, Math.min(pdf.pageRange.end, pdf.currentPage)) : pdf.currentPage,
+            viewSettings: pdf.viewSettings && { ...pdf.viewSettings, lastScrollRatio: undefined },
+          });
+          break;
+        case "toggleStackOutput":
+          state.setStackOutputHidden(id, !current.cardLayouts[id]?.hideStackOutput);
+          break;
+        case "toggleHideNode": {
+          const targetIds =
+            state.selectedCanvasIds.length > 1 && state.selectedCanvasIds.includes(id)
+              ? state.selectedCanvasIds
+              : [id];
+          const allHidden = targetIds.every((nid) => Boolean(current.cardLayouts[nid]?.hidden));
+          state.setNodesHidden(targetIds, !allHidden);
+          toast.info(
+            !allHidden
+              ? `Hid ${targetIds.length === 1 ? "node" : `${targetIds.length} nodes`} — hold ⌘ to peek`
+              : `Unhid ${targetIds.length === 1 ? "node" : `${targetIds.length} nodes`}`
+          );
+          break;
+        }
+        case "previousStackCard":
+        case "nextStackCard":
+          if (stackId && memberIds.length) {
+            const delta = action === "nextStackCard" ? 1 : -1;
+            setStackMember(stackId, memberIds[(activeIndex + delta + memberIds.length) % memberIds.length]);
+          }
+          break;
+        case "toggleStackRing":
+          if (stackId) {
+            const ring = stackRingRef.current;
+            setRingManually(stackId, !(ring?.id === stackId ? ring.unlocked : state.selectedCanvasIds.includes(stackId)));
+          }
+          break;
+        case "removeStackCard":
+          if (stackId && memberIds[activeIndex]) releaseStackMember(stackId, memberIds[activeIndex]);
+          break;
+      }
+    }
+    window.addEventListener("superlearn:research-canvas-action", onAction);
+    return () => window.removeEventListener("superlearn:research-canvas-action", onAction);
+  }, [active, createStack, finishStackCreation, focusNodeInViewport, getViewportCenterPos, handleExtractQuote,
+    releaseStackMember, setRingManually, setStackMember, stackItems]);
 
   const spawnPdfAtCenter = useCallback(() => {
     const pos = getViewportCenterPos(460, 580);
@@ -2388,7 +3020,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       }
 
       // Cmd/Ctrl+Z (Undo) & Cmd/Ctrl+Shift+Z / Ctrl+Y (Redo) outside text inputs
-      if (mod && !isTypingTarget(e.target)) {
+      if (!e.defaultPrevented && mod && !isTypingTarget(e.target)) {
         if (e.key.toLowerCase() === "z" && !e.shiftKey) {
           e.preventDefault();
           const undone = undo();
@@ -2429,7 +3061,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         const created = spawnLinkedNoteFromCard(selectedCanvasIds[0], e.shiftKey);
         focusNodeInViewport(created.id);
         toast.success(
-          e.shiftKey ? "Linked premise backwards" : "Chained follow-up note"
+          e.shiftKey ? "Chained follow-up to the left" : "Chained follow-up note"
         );
         return;
       }
@@ -2676,7 +3308,8 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     jumpSpatialFocus,
   ]);
 
-  const completedSubgoals = subgoals.filter((s) => s.completed).length;
+  const completedSubgoals = subgoals.filter((s) => s.completed).length + aggregatedCompleted;
+  const totalSubgoals = subgoals.length + aggregatedCount;
   const answeredSubgoals = subgoals.filter(
     (s) => s.answer && s.answer.trim().length > 0
   ).length;
@@ -2824,383 +3457,72 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
           if (pdfInputRef.current) pdfInputRef.current.value = "";
         }}
       />
+      <Dialog open={Boolean(rangePdfId)} onOpenChange={(open) => { if (!open) setRangePdfId(null); }}>
+        <DialogContent className="max-w-md">
+          <DialogTitle>Split PDF by page range</DialogTitle>
+          <DialogDescription>Enter page numbers or ranges separated by commas, such as 1–4, 6, 10–12.</DialogDescription>
+          <form className="space-y-3" onSubmit={(event) => {
+            event.preventDefault();
+            const pdf = pdfs.find(({ id }) => id === rangePdfId);
+            if (!pdf) return;
+            const ranges = parsePdfRanges(rangeInput, getPdfBounds(pdf));
+            if (!ranges) {
+              setRangeError(true);
+              return;
+            }
+            const stack = createStack(getViewportCenterPos(), { kind: "pdf", id: pdf.id, ranges });
+            if (stack) {
+              setRangePdfId(null);
+              finishStackCreation(stack.id);
+            }
+          }}>
+            <input autoFocus aria-label="PDF page ranges" value={rangeInput}
+              onChange={(event) => { setRangeInput(event.target.value); setRangeError(false); }}
+              className="w-full rounded-md border px-2 py-1.5 text-sm" />
+            {rangeError && <p role="alert" className="text-xs text-red-700">Enter valid ranges within the visible PDF pages.</p>}
+            <Button size="sm" type="submit">Create PDF stack</Button>
+          </form>
+        </DialogContent>
+      </Dialog>
       {/* Top-Left Collapsible Folder Subgoals HUD (with optional answers) */}
-      <div className={cn(
-        "absolute left-3.5 z-20 flex flex-col items-start gap-2",
-        currentArchiveObj ? "top-14" : "top-3.5"
-      )}>
-        {!subgoalsHudOpen ? (
-          <button
-            type="button"
-            onClick={() => setSubgoalsHudOpen(true)}
-            className="inline-flex items-center gap-2 rounded-lg border border-zinc-200 bg-white/95 px-2.5 py-1.5 text-xs font-medium text-zinc-700 shadow-xs backdrop-blur transition-colors hover:text-zinc-950"
-          >
-            <Target className="h-3.5 w-3.5 text-zinc-500" />
-            <span>
-              Subgoals {completedSubgoals}/{subgoals.length}
-            </span>
-            {answeredSubgoals > 0 && (
-              <span className="rounded bg-emerald-50 px-1 py-0.5 font-mono text-[9.5px] text-emerald-700">
-                {answeredSubgoals} ans
-              </span>
-            )}
-            <kbd className="rounded bg-zinc-100 px-1 font-mono text-[10px] text-zinc-400">
-              s
-            </kbd>
-          </button>
-        ) : (
-          <div className="w-[310px] rounded-xl border border-zinc-200/90 bg-white/95 p-3 shadow-sm backdrop-blur">
-            <div className="mb-2 flex items-center justify-between">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800">
-                <Target className="h-3.5 w-3.5 text-zinc-500" />
-                <span>
-                  Subgoals ({completedSubgoals}/{subgoals.length})
-                </span>
-                {answeredSubgoals > 0 && (
-                  <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[9.5px] font-medium text-emerald-700">
-                    {answeredSubgoals} answered
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                title="Hide subgoals (S)"
-                onClick={() => setSubgoalsHudOpen(false)}
-                className="rounded p-0.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-
-            <div className="max-h-[320px] space-y-1.5 overflow-y-auto pr-0.5">
-              {subgoals.length === 0 && (
-                <p className="py-2 text-center text-[11px] text-zinc-400">
-                  No subgoals on this folder yet.
-                </p>
-              )}
-              {subgoals.map((sg, idx) => {
-                const hasAnswer = Boolean(
-                  sg.answer && sg.answer.trim().length > 0
-                );
-                const isAnswerOpen = Boolean(expandedHudAnswerIds[sg.id]);
-
-                return (
-                  <ContextMenu key={sg.id}>
-                    <ContextMenuTrigger asChild>
-                      <div className="group rounded-lg px-1.5 py-1.5 hover:bg-zinc-50">
-                        <div className="flex items-start gap-2">
-                          <button
-                            type="button"
-                            aria-label={`Toggle ${sg.code}`}
-                            aria-pressed={sg.completed}
-                            onClick={() =>
-                              toggleSubgoal(sg.id, activeArchiveId)
-                            }
-                            className={cn(
-                              "mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border transition-colors",
-                              sg.completed
-                                ? "border-zinc-900 bg-zinc-900 text-white"
-                                : "border-zinc-300 bg-white hover:border-zinc-500"
-                            )}
-                          >
-                            {sg.completed && <Check className="h-2.5 w-2.5" />}
-                          </button>
-
-                          <div className="min-w-0 flex-1">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setOmnibarOpen(true, sg.hintQuery || sg.title)
-                              }
-                              className="w-full text-left"
-                              title={`Press ${idx + 1} to search Wikipedia/arXiv for this subgoal`}
-                            >
-                              <p
-                                className={cn(
-                                  "text-[11.5px] font-medium leading-snug text-zinc-800",
-                                  sg.completed && "text-zinc-400 line-through"
-                                )}
-                              >
-                                {sg.title}
-                              </p>
-                            </button>
-
-                            <div className="mt-1 flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                aria-label={
-                                  hasAnswer
-                                    ? `Edit HUD answer for ${sg.code}`
-                                    : `Add HUD answer for ${sg.code}`
-                                }
-                                onClick={() =>
-                                  setExpandedHudAnswerIds((prev) => ({
-                                    ...prev,
-                                    [sg.id]: !prev[sg.id],
-                                  }))
-                                }
-                                className={cn(
-                                  "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
-                                  hasAnswer
-                                    ? "bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
-                                    : "text-zinc-400 hover:bg-zinc-200/70 hover:text-zinc-700"
-                                )}
-                              >
-                                {hasAnswer ? (
-                                  <>
-                                    <MessageSquareText className="h-2.5 w-2.5" />
-                                    {isAnswerOpen ? "Hide answer" : "Answered"}
-                                  </>
-                                ) : (
-                                  <>
-                                    <MessageSquarePlus className="h-2.5 w-2.5" />
-                                    {isAnswerOpen ? "Close" : "+ Answer"}
-                                  </>
-                                )}
-                              </button>
-                            </div>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setOmnibarOpen(true, sg.hintQuery || sg.title)
-                            }
-                            title={`Search "${sg.hintQuery || sg.title}" (key ${idx + 1})`}
-                            className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 font-mono text-[10px] text-zinc-400 opacity-60 transition-opacity hover:bg-zinc-200/70 hover:text-zinc-900 group-hover:opacity-100"
-                          >
-                            <Search className="h-2.5 w-2.5" />
-                            {idx + 1}
-                          </button>
-                        </div>
-
-                        {hasAnswer && !isAnswerOpen && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedHudAnswerIds((prev) => ({
-                                ...prev,
-                                [sg.id]: true,
-                              }))
-                            }
-                            className="mt-1.5 ml-5 block w-[calc(100%-1.25rem)] rounded-md bg-emerald-50/70 px-2 py-1 text-left text-[10.5px] leading-snug text-zinc-700 line-clamp-2 hover:bg-emerald-50"
-                          >
-                            {sg.answer}
-                          </button>
-                        )}
-
-                        {isAnswerOpen && (
-                          <div className="mt-1.5 ml-5 space-y-1">
-                            <textarea
-                              aria-label={`HUD answer for ${sg.code}`}
-                              rows={2}
-                              value={sg.answer || ""}
-                              onChange={(e) =>
-                                updateFolderSubgoal(
-                                  sg.id,
-                                  { answer: e.target.value },
-                                  activeArchiveId
-                                )
-                              }
-                              placeholder="Optional answer (leave blank if just an open question)..."
-                              className="w-full resize-none rounded-md border border-zinc-200 bg-white px-2 py-1 text-[11px] leading-relaxed text-zinc-800 placeholder:text-zinc-400 focus:border-emerald-400 focus:outline-none"
-                            />
-                            {hasAnswer && (
-                              <div className="flex justify-end">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    updateFolderSubgoal(
-                                      sg.id,
-                                      { answer: "" },
-                                      activeArchiveId
-                                    );
-                                    setExpandedHudAnswerIds((prev) => ({
-                                      ...prev,
-                                      [sg.id]: false,
-                                    }));
-                                  }}
-                                  className="text-[10px] text-zinc-400 hover:text-red-600"
-                                >
-                                  Clear answer
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    </ContextMenuTrigger>
-                    <ContextMenuContent>
-                      <ContextMenuItem
-                        onSelect={() =>
-                          setOmnibarOpen(true, sg.hintQuery || sg.title)
-                        }
-                      >
-                        <Search className="h-3.5 w-3.5 text-blue-600" />
-                        Search &ldquo;{sg.hintQuery || sg.title}&rdquo;
-                      </ContextMenuItem>
-                      <ContextMenuItem
-                        onSelect={() => toggleSubgoal(sg.id, activeArchiveId)}
-                      >
-                        <Check className="h-3.5 w-3.5 text-emerald-600" />
-                        {sg.completed ? "Mark incomplete" : "Mark completed"}
-                      </ContextMenuItem>
-                      <ContextMenuItem
-                        onSelect={() =>
-                          setExpandedHudAnswerIds((prev) => ({
-                            ...prev,
-                            [sg.id]: true,
-                          }))
-                        }
-                      >
-                        <MessageSquarePlus className="h-3.5 w-3.5 text-emerald-600" />
-                        {hasAnswer ? "Edit answer" : "Add optional answer"}
-                      </ContextMenuItem>
-                      <ContextMenuItem
-                        onSelect={() => {
-                          const created = createGoalNode(sg.title, [
-                            sg.description || sg.title,
-                            `Key evidence for ${sg.code}`,
-                          ]);
-                          toast.success(`Created goal "${created.title}"`);
-                          focusNodeInViewport(created.id);
-                        }}
-                      >
-                        <Target className="h-3.5 w-3.5 text-amber-600" />
-                        Spawn Goal card on canvas
-                      </ContextMenuItem>
-                    </ContextMenuContent>
-                  </ContextMenu>
-                );
-              })}
-            </div>
-
-            {/* Quick inline add subgoal */}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!hudNewSubgoal.trim()) return;
-                addFolderSubgoal(hudNewSubgoal.trim(), undefined, activeArchiveId);
-                setHudNewSubgoal("");
-              }}
-              className="mt-2 flex items-center gap-1 rounded-lg border border-dashed border-zinc-200 bg-zinc-50/60 px-2 py-1"
-            >
-              <Plus className="h-3 w-3 shrink-0 text-zinc-400" />
-              <input
-                aria-label="Add subgoal in HUD"
-                value={hudNewSubgoal}
-                onChange={(e) => setHudNewSubgoal(e.target.value)}
-                placeholder="Add subgoal..."
-                className="min-w-0 flex-1 bg-transparent text-[11px] text-zinc-800 placeholder:text-zinc-400 focus:outline-none"
-              />
-            </form>
-
-            <div className="mt-2.5 flex items-center justify-between border-t border-zinc-100 pt-2">
-              <button
-                type="button"
-                onClick={() => setOmnibarOpen(true)}
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-600 hover:text-zinc-950"
-              >
-                <Search className="h-3 w-3" />
-                Browse page
-                <kbd className="ml-0.5 rounded bg-zinc-100 px-1 font-mono text-[9px] text-zinc-400">
-                  /
-                </kbd>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  if (activeArchiveId) {
-                    setSelectedItem({ type: "archive", id: activeArchiveId });
-                  } else {
-                    setSelectedItem({ type: "folder", id: activeCaseId });
-                  }
-                  setRightPanelOpen(true);
-                }}
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-800 hover:text-zinc-950"
-              >
-                <SlidersHorizontal className="h-3 w-3" />
-                Metadata
-              </button>
-            </div>
-          </div>
-        )}
-
-        {connectFromCardId && (
-          <div className="inline-flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-800 shadow-xs">
-            <Link2 className="h-3.5 w-3.5" />
-            Click target card to link · Esc to cancel
-          </div>
-        )}
-      </div>
+      <SubgoalsHudOverlay
+        currentArchiveObj={currentArchiveObj}
+        subgoals={subgoals}
+        completedSubgoals={completedSubgoals}
+        totalSubgoals={totalSubgoals}
+        answeredSubgoals={answeredSubgoals}
+        aggregatedSubgoals={aggregatedSubgoals}
+        brokenAggregators={brokenAggregators}
+        onFocusNode={focusNodeInViewport}
+        onJumpToSubgoalNote={jumpToSubgoalNote}
+        onZoomIntoArchive={handleZoomIntoArchive}
+      />
 
       {/* Top-Center Archive Breadcrumb Bar when zoomed inside an Archive folder */}
       {currentArchiveObj && (
+        <ArchiveBreadcrumbBar
+          currentArchiveObj={currentArchiveObj}
+          archiveBreadcrumbs={archiveBreadcrumbs}
+          onOpenArchiveEditor={handleOpenArchiveEditor}
+        />
+      )}
+
+      {/* Command-Peek Banner when holding ⌘ over a canvas with hidden nodes */}
+      {peekingHidden && hiddenCountOnCanvas > 0 && (
         <div
-          data-testid="archive-breadcrumb-bar"
-          className="absolute left-1/2 top-3.5 z-20 flex max-w-[calc(100%-1.75rem)] -translate-x-1/2 items-center gap-1.5 whitespace-nowrap rounded-full border border-[#d6c6a8] bg-[#fcfaf4]/95 px-3 py-1.5 text-xs shadow-sm backdrop-blur"
+          data-testid="hidden-peek-banner"
+          className={cn(
+            "pointer-events-none absolute left-1/2 z-30 -translate-x-1/2 rounded-full border border-zinc-300 bg-zinc-900/95 px-3 py-1 text-[11px] font-medium text-white shadow-lg backdrop-blur",
+            currentArchiveObj ? "top-14" : "top-3.5"
+          )}
         >
-          <button
-            type="button"
-            aria-label="Zoom out to parent canvas"
-            onClick={() =>
-              navigateWorkspace({ archiveId: currentArchiveObj.parentArchiveId || null, mode: "canvas" })
-            }
-            className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium text-zinc-700 transition-colors hover:bg-amber-900/10 hover:text-zinc-950"
-          >
-            <ArrowLeft className="h-3 w-3" />
-            Back
-          </button>
-
-          <span className="h-3.5 w-px bg-[#dfd3bc]" />
-
-          <button
-            type="button"
-            onClick={() => navigateWorkspace({ archiveId: null, mode: "canvas" })}
-            className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-zinc-500 hover:bg-black/5 hover:text-zinc-900"
-          >
-            Root Canvas
-          </button>
-
-          <div className="flex min-w-0 items-center gap-1 overflow-x-auto [scrollbar-width:none]">
-          {archiveBreadcrumbs.map((crumb, idx) => {
-            const isCurrent = idx === archiveBreadcrumbs.length - 1;
-            return (
-              <div key={crumb.id} className="flex min-w-0 items-center gap-1">
-                <ChevronRight className="h-3 w-3 text-zinc-400" />
-                <button
-                  type="button"
-                  disabled={isCurrent}
-                  onClick={() => navigateWorkspace({ archiveId: crumb.id, mode: "canvas" })}
-                  className={cn(
-                    "inline-flex min-w-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium",
-                    isCurrent
-                      ? "bg-[#efe5d1] font-semibold text-[#5f4927]"
-                      : "text-zinc-600 hover:bg-black/5 hover:text-zinc-950"
-                  )}
-                >
-                  <Archive className="h-3 w-3 shrink-0" />
-                  <span className="max-w-[140px] truncate" title={crumb.title}>{crumb.title}</span>
-                </button>
-              </div>
-            );
-          })}
-          </div>
-
-          <span className="h-3.5 w-px bg-[#dfd3bc]" />
-
-          <button
-            type="button"
-            onClick={() => handleOpenArchiveEditor(currentArchiveObj.id)}
-            className="shrink-0 rounded-full bg-zinc-900 px-2.5 py-0.5 text-[10.5px] font-medium text-white hover:bg-zinc-800"
-          >
-            Edit summary
-          </button>
+          Viewing {hiddenCountOnCanvas} hidden node
+          {hiddenCountOnCanvas === 1 ? "" : "s"} · Right-click to unhide · Release ⌘ to hide
         </div>
       )}
 
       <div data-archive-scope={activeArchiveId || "root"} className="h-full w-full">
+      <StackRingContext.Provider value={stackRing}>
       <CanvasFlowLayer
         scope={scope}
         storeNodes={storeNodes}
@@ -3210,6 +3532,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         edgeTypes={edgeTypes}
         connectionMode={ConnectionMode.Loose}
         onNodesChange={onNodesChange}
+        onNodeDrag={onNodeDrag}
         onNodeDragStart={onNodeDragStart}
         onNodeDragStop={onNodeDragStop}
         onConnect={onConnect}
@@ -3223,6 +3546,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
           setSelectedEdgeId(edge.id);
         }}
         onPaneClick={() => {
+          updateStackRing(null);
           setContextMenu(null);
           setSelectedEdgeId(null);
           setConnectFromCardId(null);
@@ -3262,6 +3586,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         )}
         <Controls position="bottom-left" showInteractive={false} fitViewOptions={FIT_BOARD_OPTIONS} />
       </CanvasFlowLayer>
+      </StackRingContext.Provider>
       </div>
 
       <Popover open={active && shortcutsOpen} onOpenChange={setShortcutsOpen}>
@@ -3327,7 +3652,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
                 <ShortcutRow k="n" desc="New personal note card" />
                 <ShortcutRow k="t" desc="New Goal / TODO checklist node" />
                 <ShortcutRow k="d" desc="New 3D Flashcard stack node" />
-                <ShortcutRow k="Tab / ⇧Tab" desc="Chain next / backwards premise note" />
+                <ShortcutRow k="Tab / ⇧Tab" desc="Chain follow-up right / left" />
                 <ShortcutRow k="g" desc="Group selected cards into section" />
                 <ShortcutRow k="⇧G" desc="Collapse selection into Archive note" />
                 <ShortcutRow k="e" desc="Extract highlight / excerpt to note" />
@@ -3365,11 +3690,32 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
             }
           />
 
+          {/* Canvas-Aware AI Command Modal (⌘J) */}
+          <AiCanvasCommandModal
+            getSpawnPos={() => getViewportCenterPos(340, 260)}
+            onFocusNode={focusNodeInViewport}
+          />
+
           {/* Complete Cursor Right-Click Context Menu */}
           <CanvasContextMenu
             target={contextMenu}
             onClose={() => setContextMenu(null)}
             actions={contextMenuActions}
+          />
+
+          {/* Unarchive Warning Dialog when external aggregators would break */}
+          <CanvasDeleteWarningDialog
+            open={Boolean(unarchiveWarning)}
+            impact={unarchiveWarning?.impact ?? null}
+            confirmLabel="Unarchive anyway"
+            onCancel={() => setUnarchiveWarning(null)}
+            onConfirm={() => {
+              if (!unarchiveWarning) return;
+              const id = unarchiveWarning.archiveId;
+              setUnarchiveWarning(null);
+              unarchiveNode(id);
+              toast.info("Unarchived folder — restored items to canvas");
+            }}
           />
 
           {/* Symlink Destination Picker Modal */}
@@ -3396,245 +3742,6 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
           )}
         </>
       )}
-    </div>
-  );
-}
-
-function SymlinkDestinationModal({
-  targetTitle,
-  onClose,
-  onPick,
-}: {
-  targetTitle: string;
-  onClose: () => void;
-  onPick: (destCaseId: string, destArchiveId: string | null, destLabel: string) => void;
-}) {
-  const cases = useInvestigationStore((s) => s.cases);
-  const sessions = useInvestigationStore((s) => s.sessions);
-  const activeCaseId = useInvestigationStore((s) => s.activeCaseId);
-  const activeArchiveId = useInvestigationStore((s) => s.activeArchiveId);
-
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-xs"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="w-full max-w-md overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-2xl">
-        <div className="flex items-center justify-between border-b border-zinc-200 px-4 py-3">
-          <div className="flex min-w-0 items-center gap-2">
-            <Link2 className="h-4 w-4 shrink-0 text-indigo-600" />
-            <div className="min-w-0">
-              <h3 className="truncate text-sm font-semibold text-zinc-900">
-                Symlink to Folder or Archive
-              </h3>
-              <p className="truncate text-[11px] text-zinc-500">
-                Create a live pointer to &ldquo;{targetTitle}&rdquo;
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-md p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-        <div className="max-h-80 space-y-1 overflow-y-auto p-3">
-          {cases.map((c) => {
-            const sess = sessions[c.id];
-            const archs = sess?.archives || [];
-            const isCurRoot = c.id === activeCaseId && activeArchiveId === null;
-            return (
-              <div key={c.id} className="space-y-0.5">
-                <button
-                  type="button"
-                  onClick={() => onPick(c.id, null, c.title)}
-                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-800 transition-colors hover:bg-indigo-50 hover:text-indigo-900"
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <FolderPlus className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
-                    <span className="truncate">{c.title}</span>
-                  </span>
-                  {isCurRoot && (
-                    <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-500">
-                      Current
-                    </span>
-                  )}
-                </button>
-                {archs.map((a) => {
-                  const isCurArch = c.id === activeCaseId && activeArchiveId === a.id;
-                  return (
-                    <button
-                      key={a.id}
-                      type="button"
-                      onClick={() => onPick(c.id, a.id, `${c.title} / ${a.title}`)}
-                      className="flex w-full items-center justify-between rounded-lg py-1.5 pr-2.5 pl-7 text-left text-xs text-zinc-700 transition-colors hover:bg-indigo-50 hover:text-indigo-900"
-                    >
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        <Archive className="h-3 w-3 shrink-0 text-amber-600" />
-                        <span className="truncate">{a.title}</span>
-                      </span>
-                      {isCurArch && (
-                        <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-500">
-                          Current
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            );
-          })}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// Cards with fixed side handles can enter React Flow's viewport culling before
-// their first DOM measurement. Goal and archive ports still need measuring.
-function seedCardBounds(node: Node): Node {
-  if (
-    node.type !== "browserCard" &&
-    node.type !== "noteCard" &&
-    node.type !== "flashcardCard" &&
-    node.type !== "imageCard" &&
-    node.type !== "pdfCard" &&
-    node.type !== "symlinkCard"
-  ) {
-    return node;
-  }
-  const width = Number(node.style?.width);
-  const height = Number(node.style?.height);
-  if (!(width > 0 && height > 0)) return node;
-  return {
-    ...node,
-    initialWidth: width,
-    initialHeight: height,
-    handles: [
-      { id: "left", type: "source", position: Position.Left, x: 0, y: height / 2 - 0.5 },
-      { id: "right", type: "source", position: Position.Right, x: width - 1, y: height / 2 - 0.5 },
-      { id: "top", type: "source", position: Position.Top, x: width / 2 - 0.5, y: 0 },
-      { id: "bottom", type: "source", position: Position.Bottom, x: width / 2 - 0.5, y: height - 1 },
-    ],
-  };
-}
-
-function CanvasFlowLayer({
-  scope,
-  storeNodes,
-  getEdges,
-  isDraggingRef,
-  onNodesChange,
-  ...flowProps
-}: Omit<ReactFlowProps, "nodes" | "edges"> & {
-  scope: string;
-  storeNodes: Node[];
-  getEdges: (nodes: Node[]) => Edge[];
-  isDraggingRef: { current: boolean };
-}) {
-  const largeCanvas = storeNodes.length > LARGE_CANVAS_SIZE;
-  const initialNodes = useMemo(() => largeCanvas ? storeNodes.map(seedCardBounds) : storeNodes,
-    [largeCanvas, storeNodes]);
-  const [flow, setFlow] = useState(() => ({ scope, nodes: initialNodes }));
-  const liveNodes = flow.scope === scope ? flow.nodes : initialNodes;
-
-  useLayoutEffect(() => {
-    setFlow((previous) => {
-      if (previous.scope !== scope) return { scope, nodes: initialNodes };
-      if (isDraggingRef.current) return previous;
-      const previousById = new Map(previous.nodes.map((node) => [node.id, node]));
-      const nodes = initialNodes.map((node) => {
-        const old = previousById.get(node.id);
-        if (!old) return node;
-        const sameStyle = shallow(old.style, node.style);
-        const sameData = shallow(old.data, node.data);
-        const samePosition = shallow(old.position, node.position);
-        if (sameStyle && sameData && samePosition && old.selected === node.selected &&
-            old.type === node.type && old.parentId === node.parentId && !old.dragging) {
-          return old;
-        }
-        const sameSize = old.style?.width === node.style?.width &&
-          old.style?.height === node.style?.height;
-        const measured = sameSize ? old.measured : undefined;
-        return {
-          ...node,
-          data: sameData ? old.data : node.data,
-          style: sameStyle ? old.style : node.style,
-          handles: measured ? undefined : node.handles,
-          measured,
-        };
-      });
-      return { scope, nodes };
-    });
-  }, [initialNodes, isDraggingRef, scope]);
-
-  const onLiveChange = useCallback((changes: NodeChange[]) => {
-    setFlow((previous) => {
-      const nodes = applyNodeChanges(changes, previous.scope === scope ? previous.nodes : initialNodes);
-      if (!largeCanvas || !changes.some((change) => change.type === "dimensions")) {
-        return { scope, nodes };
-      }
-      return {
-        scope,
-        nodes: nodes.map((node) => {
-          // React Flow has replaced the estimated handle locations with DOM measurements.
-          if (!node.handles || !node.measured?.width || !node.measured.height) return node;
-          return { ...node, handles: undefined };
-        }),
-      };
-    });
-    onNodesChange?.(changes);
-  }, [initialNodes, largeCanvas, onNodesChange, scope]);
-  const edges = useMemo(() => getEdges(liveNodes), [getEdges, liveNodes]);
-  const overview = useStore((state) => largeCanvas && state.transform[2] < READER_DETAIL_ZOOM);
-
-  return (
-    <CanvasReaderDetail.Provider value={overview ? "overview" : largeCanvas ? "visible" : "full"}>
-      <ReactFlow
-        {...flowProps}
-        nodes={liveNodes}
-        edges={edges}
-        onNodesChange={onLiveChange}
-        onlyRenderVisibleElements={largeCanvas}
-      />
-    </CanvasReaderDetail.Provider>
-  );
-}
-
-function KeyHint({
-  k,
-  label,
-  onClick,
-}: {
-  k: string;
-  label: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="inline-flex items-center gap-1 transition-colors hover:text-zinc-950"
-    >
-      <kbd className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-700">
-        {k}
-      </kbd>
-      <span>{label}</span>
-    </button>
-  );
-}
-
-function ShortcutRow({ k, desc }: { k: string; desc: string }) {
-  return (
-    <div className="flex items-center justify-between gap-2">
-      <span className="text-zinc-500">{desc}</span>
-      <kbd className="shrink-0 rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-700">
-        {k}
-      </kbd>
     </div>
   );
 }

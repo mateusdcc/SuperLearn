@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   FolderOpen,
@@ -11,13 +12,14 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { useInvestigationStore } from "@/store/useInvestigationStore";
+import { getNoteAggregators } from "@/lib/aggregators";
 import {
   getDefaultVaultsDir,
   isTauriRuntime,
   pickDirectoryDialog,
   revealInFinder,
 } from "@/services/tauriBridge";
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -41,6 +43,8 @@ function VaultManagerModalBody() {
   const setOpen = useInvestigationStore((s) => s.setVaultManagerOpen);
   const vaults = useInvestigationStore((s) => s.vaults);
   const activeVault = useInvestigationStore((s) => s.activeVault);
+  const cases = useInvestigationStore((s) => s.cases);
+  const sessions = useInvestigationStore((s) => s.sessions);
   const switchToVault = useInvestigationStore((s) => s.switchToVault);
   const createNewVault = useInvestigationStore((s) => s.createNewVault);
   const removeVaultEntry = useInvestigationStore((s) => s.removeVaultEntry);
@@ -51,6 +55,12 @@ function VaultManagerModalBody() {
   const [openPathDraft, setOpenPathDraft] = useState("");
   const [showManualOpen, setShowManualOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [confirmRemoveVault, setConfirmRemoveVault] = useState<{
+    id: string;
+    name: string;
+    path: string;
+    isActive: boolean;
+  } | null>(null);
 
   useEffect(() => {
     setView(initialMode || "home");
@@ -254,8 +264,12 @@ function VaultManagerModalBody() {
                               <DropdownMenuItem
                                 className="text-red-600 focus:text-red-700"
                                 onSelect={() => {
-                                  void removeVaultEntry(v.id);
-                                  toast.info("Removed vault from list (files kept on disk)");
+                                  setConfirmRemoveVault({
+                                    id: v.id,
+                                    name: v.name,
+                                    path: v.path,
+                                    isActive,
+                                  });
                                 }}
                               >
                                 <span className="flex items-center gap-2">
@@ -444,6 +458,74 @@ function VaultManagerModalBody() {
           </div>
         </div>
       </DialogContent>
+      {confirmRemoveVault && (
+        <Dialog
+          open={Boolean(confirmRemoveVault)}
+          onOpenChange={(v) => !v && setConfirmRemoveVault(null)}
+        >
+          <DialogContent className="max-w-md">
+            <DialogHeader>
+              <div className="flex items-center gap-2 text-amber-700">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <DialogTitle className="text-zinc-950">
+                  Remove vault &ldquo;{confirmRemoveVault.name}&rdquo;?
+                </DialogTitle>
+              </div>
+              <DialogDescription className="pt-1 text-xs leading-relaxed text-zinc-600">
+                This removes the vault from SuperLearn&apos;s quick list. Your files
+                at <code className="text-[11px]">{confirmRemoveVault.path}</code>{" "}
+                will stay on disk and can be re-opened later.
+              </DialogDescription>
+            </DialogHeader>
+            {confirmRemoveVault.isActive && (() => {
+              const aggNotes = cases.flatMap((c) =>
+                (sessions[c.id]?.notes || [])
+                  .filter((n) => getNoteAggregators(n).length > 0)
+                  .map((n) => ({ title: n.title, folder: c.title }))
+              );
+              if (aggNotes.length === 0) return null;
+              return (
+                <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-2.5 text-[11px] text-amber-950">
+                  <p className="font-semibold">
+                    Active vault has {aggNotes.length} aggregator note
+                    {aggNotes.length === 1 ? "" : "s"}:
+                  </p>
+                  <ul className="mt-1 list-disc space-y-0.5 pl-4 text-amber-900">
+                    {aggNotes.slice(0, 5).map((item, idx) => (
+                      <li key={idx}>
+                        {item.title} ({item.folder})
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              );
+            })()}
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setConfirmRemoveVault(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                onClick={() => {
+                  const target = confirmRemoveVault;
+                  setConfirmRemoveVault(null);
+                  void removeVaultEntry(target.id);
+                  toast.info(`Removed "${target.name}" from list (files kept on disk)`);
+                }}
+              >
+                Remove from list
+              </Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
     </Dialog>
   );
 }

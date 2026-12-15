@@ -1,8 +1,11 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { bootstrapSuperLearnKernel } from "./plugins";
 import App from "./App";
 import "./index.css";
+
+bootstrapSuperLearnKernel();
 
 const queryClient = new QueryClient({
   defaultOptions: {
