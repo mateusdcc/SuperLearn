@@ -76,6 +76,7 @@ export function PdfPageSurface({
 
   const [inView, setInView] = useState(!lazy || pageNumber <= 3);
   const [rendering, setRendering] = useState(false);
+  const [renderFailed, setRenderFailed] = useState(false);
   const [pageSize, setPageSize] = useState<{ width: number; height: number }>({
     width: Math.max(240, Math.min(containerWidth, 520)),
     height: Math.round(Math.max(240, Math.min(containerWidth, 520)) * 1.29),
@@ -123,6 +124,7 @@ export function PdfPageSurface({
     let cancelled = false;
     let renderTask: ReturnType<PDFPageProxy["render"]> | null = null;
     setRendering(true);
+    setRenderFailed(false);
 
     doc
       .getPage(pageNumber)
@@ -158,7 +160,7 @@ export function PdfPageSurface({
         });
 
         const ctx = canvas.getContext("2d");
-        if (!ctx) return;
+        if (!ctx) throw new Error("PDF canvas is unavailable");
 
         renderTask = page.render({
           canvasContext: ctx,
@@ -198,7 +200,7 @@ export function PdfPageSurface({
         }
       })
       .catch(() => {
-        // ignore cancelled renders
+        if (!cancelled) setRenderFailed(true);
       })
       .finally(() => {
         if (!cancelled) setRendering(false);
@@ -206,6 +208,7 @@ export function PdfPageSurface({
 
     return () => {
       cancelled = true;
+      onRegisterCanvas(pageNumber, null);
       if (renderTask) {
         try {
           renderTask.cancel();
@@ -450,6 +453,11 @@ export function PdfPageSurface({
         {rendering && (
           <div className="pointer-events-none absolute right-2 top-2 z-30 rounded bg-white/85 p-1 shadow-xs">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-500" />
+          </div>
+        )}
+        {renderFailed && (
+          <div role="status" className="pointer-events-none absolute inset-0 z-30 grid place-items-center text-xs text-zinc-500">
+            Could not render page {pageNumber}.
           </div>
         )}
       </div>

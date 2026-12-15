@@ -43,7 +43,6 @@ import {
   extractPdfFilesFromDataTransfer,
   ingestPdfFileToVault,
   openPdfDocument,
-  pdfjsLib,
 } from "@/lib/pdfAssets";
 import { ingestImageBlobToVault } from "@/lib/imageAssets";
 import { cn } from "@/lib/utils";
@@ -445,8 +444,8 @@ export function PdfDocumentViewer({
         const fileName = `${safeBase}-p${targetPage}-${rect ? "crop" : "page"}.png`;
         const saved = await ingestImageBlobToVault(
           blob,
-          fileName,
-          vaultPath ?? undefined
+          vaultPath,
+          fileName
         );
         onExtractImage(
           pdf.id,
@@ -513,8 +512,8 @@ export function PdfDocumentViewer({
           const item = found[i];
           const saved = await ingestImageBlobToVault(
             item.blob,
-            `${safeBase}-p${targetPage}-img${i + 1}.png`,
-            vaultPath ?? undefined
+            vaultPath,
+            `${safeBase}-p${targetPage}-img${i + 1}.png`
           );
           onExtractImage(
             pdf.id,

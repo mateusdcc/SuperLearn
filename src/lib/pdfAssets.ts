@@ -1,6 +1,7 @@
 import { getPdfBounds } from "@/lib/sourceViews";
 import type { PdfNodeModel, PdfPageRange } from "@/types/investigation";
 import * as pdfjsLib from "pdfjs-dist";
+import type { DocumentInitParameters } from "pdfjs-dist/types/src/display/api";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import {
   isTauriRuntime,
@@ -15,6 +16,12 @@ if (typeof window !== "undefined") {
 }
 
 export { pdfjsLib };
+
+function getPdfDocument(options: DocumentInitParameters) {
+  const decoderPath = import.meta.env.DEV ? "node_modules/pdfjs-dist/wasm/" : "pdfjs-wasm/";
+  const wasmUrl = new URL(`${import.meta.env.BASE_URL}${decoderPath}`, document.baseURI).href;
+  return pdfjsLib.getDocument({ ...options, wasmUrl });
+}
 
 const IDB_NAME = "superlearn-pdf-blobs";
 const IDB_STORE = "pdfs";
@@ -130,14 +137,14 @@ const PDF_CHUNK_SIZE = 64 * 1024;
 
 async function createPdfLoadingTask(src: string) {
   const options = { disableStream: true, disableAutoFetch: true, rangeChunkSize: PDF_CHUNK_SIZE };
-  if (/^(https?:|blob:)/i.test(src)) return pdfjsLib.getDocument({ ...options, url: src });
+  if (/^(https?:|blob:)/i.test(src)) return getPdfDocument({ ...options, url: src });
 
   if (src.startsWith("idb-pdf://")) {
     const blob = await getPdfFromIdb(src.slice("idb-pdf://".length));
     if (!blob) throw new Error("PDF binary not found in local browser storage");
     const initial = new Uint8Array(await blob.slice(0, PDF_CHUNK_SIZE).arrayBuffer());
     const range = new pdfjsLib.PDFDataRangeTransport(blob.size, initial, true);
-    const task = pdfjsLib.getDocument({ ...options, range });
+    const task = getPdfDocument({ ...options, range });
     let aborted = false;
     range.abort = () => { aborted = true; };
     range.requestDataRange = (start, end) => {
@@ -160,10 +167,10 @@ async function createPdfLoadingTask(src: string) {
     const size = Number(initial.headers.get("Content-Range")?.split("/").pop());
     if (initial.status !== 206 || !size) {
       if (initial.status === 206) throw new Error("The PDF size is missing from the range response");
-      return pdfjsLib.getDocument({ data: bytes });
+      return getPdfDocument({ data: bytes });
     }
     const range = new pdfjsLib.PDFDataRangeTransport(size, bytes, true);
-    const task = pdfjsLib.getDocument({ ...options, range });
+    const task = getPdfDocument({ ...options, range });
     range.abort = () => controller.abort();
     range.requestDataRange = (start, end) => {
       void fetchRange(start, end).then(async (response) => {
@@ -178,7 +185,7 @@ async function createPdfLoadingTask(src: string) {
     return task;
   }
 
-  return pdfjsLib.getDocument({ data: (await loadPdfBytes(src)).slice() });
+  return getPdfDocument({ data: (await loadPdfBytes(src)).slice() });
 }
 
 interface SharedPdf {
@@ -242,10 +249,9 @@ export async function ingestPdfFileToVault(
   // Inspect PDF metadata & first pages' text via pdf.js
   let pageCount = 1;
   let extractedText = "";
+  let task: ReturnType<typeof getPdfDocument> | undefined;
   try {
-    const probeCopy = new Uint8Array(bytes.byteLength);
-    probeCopy.set(bytes);
-    const task = pdfjsLib.getDocument({ data: probeCopy });
+    task = getPdfDocument({ data: bytes.slice() });
     const doc = await task.promise;
     pageCount = doc.numPages || 1;
     const samplePages = Math.min(pageCount, 3);
@@ -261,9 +267,10 @@ export async function ingestPdfFileToVault(
       if (pageStr) chunks.push(pageStr);
     }
     extractedText = chunks.join("\n").slice(0, 2400);
-    await task.destroy();
   } catch {
     // Allow upload even if text extraction fails on a scanned PDF
+  } finally {
+    await task?.destroy().catch(() => undefined);
   }
 
   let savedSrc: string;
@@ -366,6 +373,7 @@ export async function extractEmbeddedImagesFromPdfPage(
     const fn = opList.fnArray[i];
     if (
       fn !== pdfjsLib.OPS.paintImageXObject &&
+      fn !== pdfjsLib.OPS.paintImageXObjectRepeat &&
       fn !== pdfjsLib.OPS.paintInlineImageXObject
     ) {
       continue;
@@ -388,11 +396,13 @@ export async function extractEmbeddedImagesFromPdfPage(
       seenNames.add(arg);
       try {
         imgObj = await new Promise((resolve) => {
-          const timer = setTimeout(() => resolve(null), 600);
-          page.objs.get(arg, (obj: unknown) => {
+          const objects = arg.startsWith("g_") ? page.commonObjs : page.objs;
+          const finish = (obj: unknown) => {
             clearTimeout(timer);
             resolve((obj as typeof imgObj) || null);
-          });
+          };
+          const timer = setTimeout(() => finish(null), 5000);
+          objects.get(arg, finish, () => finish(null));
         });
       } catch {
         imgObj = null;
@@ -418,7 +428,17 @@ export async function extractEmbeddedImagesFromPdfPage(
       const h = imgObj.height;
       const raw = imgObj.data;
       const rgba = new Uint8ClampedArray(w * h * 4);
-      if (raw.length === w * h * 4) {
+      if (imgObj.kind === pdfjsLib.ImageKind.GRAYSCALE_1BPP) {
+        const rowBytes = Math.ceil(w / 8);
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            const gray = raw[y * rowBytes + (x >> 3)] & (128 >> (x % 8)) ? 255 : 0;
+            const offset = (y * w + x) * 4;
+            rgba.fill(gray, offset, offset + 3);
+            rgba[offset + 3] = 255;
+          }
+        }
+      } else if (raw.length === w * h * 4) {
         rgba.set(raw);
       } else if (raw.length === w * h * 3) {
         for (let p = 0, q = 0; p < raw.length; p += 3, q += 4) {
