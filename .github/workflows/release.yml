@@ -1,0 +1,140 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0). Leave empty to use src-tauri/tauri.conf.json version."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.release.outputs.release_id }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create or reuse draft release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+            TAG="v${VERSION}"
+          fi
+
+          EXISTING_ID="$(gh api "/repos/${{ github.repository }}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1)"
+
+          if [ -n "$EXISTING_ID" ]; then
+            RELEASE_ID="$EXISTING_ID"
+          else
+            BODY=$(cat <<'EOF'
+          ## Downloads
+
+          - **macOS (Apple Silicon — M1/M2/M3/M4):** Download the `*_aarch64.dmg` file.
+          - **macOS (Intel):** Download the `*_x64.dmg` file.
+          - **Windows (64-bit):** Download the `*_x64-setup.exe` installer (recommended) or `*_x64_en-US.msi`.
+
+          ## First-Launch Notes (Unsigned Builds)
+
+          These installers are not yet code-signed with paid Apple/Windows developer certificates:
+
+          - **macOS:** Drag **SuperLearn** to **Applications**. If macOS says the app is damaged or from an unidentified developer, open Terminal and run:
+            ```bash
+            xattr -cr /Applications/SuperLearn.app
+            ```
+            Then open SuperLearn normally.
+          - **Windows:** If SmartScreen displays *"Windows protected your PC"*, click **More info** → **Run anyway**.
+          EOF
+            )
+
+            RELEASE_ID="$(gh api --method POST "/repos/${{ github.repository }}/releases" \
+              -f tag_name="$TAG" \
+              -f target_commitish="${{ github.sha }}" \
+              -f name="SuperLearn ${TAG}" \
+              -f body="$BODY" \
+              -F draft=true \
+              -F prerelease=false \
+              --jq '.id')"
+          fi
+
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+            args: "--target aarch64-apple-darwin"
+          - platform: macos-latest
+            target: x86_64-apple-darwin
+            args: "--target x86_64-apple-darwin"
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+            args: ""
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: ${{ matrix.platform }}-${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build and upload Tauri bundles
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          args: ${{ matrix.args }}
+
+  publish-release:
+    needs: [create-release, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api --method PATCH "/repos/${{ github.repository }}/releases/${{ needs.create-release.outputs.release_id }}" \
+            -F draft=false
