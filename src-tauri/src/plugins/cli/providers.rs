@@ -1,5 +1,6 @@
 use crate::domain::models::{CliPromptRequest, CliProviderInfo};
 use crate::kernel::BoxFuture;
+use crate::plugins::cli::{acp, images::{claude_input, ImageFiles}};
 use crate::plugins::cli::process::{
     probe_ollama_models, probe_provider_models, probe_version, resolve_binary,
 };
@@ -10,6 +11,8 @@ pub struct PreparedCliCommand {
     pub command: Command,
     pub stdin_payload: Option<String>,
     pub temp_out_file: Option<PathBuf>,
+    pub image_files: Option<ImageFiles>,
+    pub claude_json_output: bool,
 }
 
 pub trait CliProviderAdapter: Send + Sync {
@@ -40,7 +43,9 @@ pub trait CliProviderAdapter: Send + Sync {
                     resolved_path: Some(bin_path.to_string_lossy().to_string()),
                     available: true,
                     version,
-                    models,
+                    models: models.ids,
+                    model_reasoning: models.reasoning,
+                    default_model: models.default_model,
                     description: self.description().to_string(),
                     invocation_hint: self.invocation_hint().to_string(),
                 }
@@ -53,6 +58,8 @@ pub trait CliProviderAdapter: Send + Sync {
                     available: false,
                     version: None,
                     models: Vec::new(),
+                    model_reasoning: Default::default(),
+                    default_model: None,
                     description: self.description().to_string(),
                     invocation_hint: self.invocation_hint().to_string(),
                 }
@@ -66,6 +73,20 @@ pub trait CliProviderAdapter: Send + Sync {
         full_prompt: &'a str,
         model: Option<&'a str>,
     ) -> BoxFuture<'a, Result<PreparedCliCommand, String>>;
+
+    fn stream_images<'a>(
+        &'a self,
+        _req: &'a CliPromptRequest,
+        _full_prompt: &'a str,
+        _emit: &'a mut (dyn FnMut(String) -> Result<(), String> + Send),
+    ) -> Option<BoxFuture<'a, Result<(), String>>> {
+        None
+    }
+}
+
+pub fn valid_reasoning_effort(value: Option<&str>) -> Option<&str> {
+    value.filter(|value| matches!(*value, "none" | "minimal" | "low" | "medium" | "high"
+        | "xhigh" | "max" | "ultra" | "persistent" | "enabled"))
 }
 
 fn missing_binary_err(binary: &str) -> String {
@@ -86,9 +107,17 @@ impl CliProviderAdapter for AgyAdapter {
     fn invocation_hint(&self) -> &'static str {
         "agy --print <prompt> --output-format text --disable-slash-commands"
     }
+    fn stream_images<'a>(
+        &'a self,
+        req: &'a CliPromptRequest,
+        full_prompt: &'a str,
+        emit: &'a mut (dyn FnMut(String) -> Result<(), String> + Send),
+    ) -> Option<BoxFuture<'a, Result<(), String>>> {
+        Some(Box::pin(acp::stream_images(req, full_prompt, emit)))
+    }
     fn prepare_command<'a>(
         &'a self,
-        _req: &'a CliPromptRequest,
+        req: &'a CliPromptRequest,
         full_prompt: &'a str,
         model: Option<&'a str>,
     ) -> BoxFuture<'a, Result<PreparedCliCommand, String>> {
@@ -100,10 +129,20 @@ impl CliProviderAdapter for AgyAdapter {
                 .arg("--output-format")
                 .arg("text")
                 .arg("--disable-slash-commands");
+            let effort = valid_reasoning_effort(req.reasoning_effort.as_deref())
+                .filter(|level| matches!(*level, "none" | "low" | "medium" | "high" | "xhigh" | "max"));
             if let Some(m) = model {
-                c.arg("--model").arg(m);
+                let base = if effort.is_some() {
+                    m.rsplit_once('-').filter(|(_, suffix)| matches!(*suffix,
+                        "none" | "low" | "medium" | "high" | "xhigh" | "max"))
+                        .map_or(m, |(base, _)| base)
+                } else { m };
+                c.arg("--model").arg(base);
             }
-            Ok(PreparedCliCommand { command: c, stdin_payload: None, temp_out_file: None })
+            if let Some(effort) = effort {
+                c.arg("--effort").arg(effort);
+            }
+            Ok(PreparedCliCommand { command: c, stdin_payload: None, temp_out_file: None, image_files: None, claude_json_output: false })
         })
     }
 }
@@ -121,7 +160,7 @@ impl CliProviderAdapter for CodexAdapter {
     }
     fn prepare_command<'a>(
         &'a self,
-        _req: &'a CliPromptRequest,
+        req: &'a CliPromptRequest,
         full_prompt: &'a str,
         model: Option<&'a str>,
     ) -> BoxFuture<'a, Result<PreparedCliCommand, String>> {
@@ -132,7 +171,12 @@ impl CliProviderAdapter for CodexAdapter {
                 uuid::Uuid::new_v4()
             ));
             let mut c = Command::new(bin);
-            c.arg("exec")
+            c.arg("exec");
+            let image_files = ImageFiles::prepare(&req.images).await?;
+            if let Some(files) = &image_files {
+                c.arg("--image").args(&files.paths);
+            }
+            c
                 .arg("--skip-git-repo-check")
                 .arg("--ephemeral")
                 .arg("-s")
@@ -144,11 +188,16 @@ impl CliProviderAdapter for CodexAdapter {
             if let Some(m) = model {
                 c.arg("-m").arg(m);
             }
+            if let Some(effort) = valid_reasoning_effort(req.reasoning_effort.as_deref()) {
+                c.arg("-c").arg(format!("model_reasoning_effort=\"{effort}\""));
+            }
             c.arg("-");
             Ok(PreparedCliCommand {
                 command: c,
                 stdin_payload: Some(full_prompt.to_string()),
                 temp_out_file: Some(tmp_path),
+                image_files,
+                claude_json_output: false,
             })
         })
     }
@@ -167,18 +216,31 @@ impl CliProviderAdapter for ClaudeAdapter {
     }
     fn prepare_command<'a>(
         &'a self,
-        _req: &'a CliPromptRequest,
+        req: &'a CliPromptRequest,
         full_prompt: &'a str,
         model: Option<&'a str>,
     ) -> BoxFuture<'a, Result<PreparedCliCommand, String>> {
         Box::pin(async move {
             let bin = resolve_binary("claude").ok_or_else(|| missing_binary_err("claude"))?;
             let mut c = Command::new(bin);
-            c.arg("-p").arg(full_prompt).arg("--output-format").arg("text");
+            let has_images = !req.images.is_empty();
+            let stdin_payload = if has_images {
+                c.arg("-p").arg("--input-format").arg("stream-json")
+                    .arg("--output-format").arg("stream-json").arg("--verbose");
+                Some(claude_input(full_prompt, &req.images)?)
+            } else {
+                c.arg("-p").arg(full_prompt).arg("--output-format").arg("text");
+                None
+            };
             if let Some(m) = model {
                 c.arg("--model").arg(m);
             }
-            Ok(PreparedCliCommand { command: c, stdin_payload: None, temp_out_file: None })
+            if let Some(effort) = valid_reasoning_effort(req.reasoning_effort.as_deref())
+                .filter(|value| matches!(*value, "low" | "medium" | "high" | "xhigh" | "max"))
+            {
+                c.arg("--effort").arg(effort);
+            }
+            Ok(PreparedCliCommand { command: c, stdin_payload, temp_out_file: None, image_files: None, claude_json_output: has_images })
         })
     }
 }
@@ -194,18 +256,24 @@ impl CliProviderAdapter for GeminiAdapter {
     fn invocation_hint(&self) -> &'static str { "gemini -p <prompt>" }
     fn prepare_command<'a>(
         &'a self,
-        _req: &'a CliPromptRequest,
+        req: &'a CliPromptRequest,
         full_prompt: &'a str,
         model: Option<&'a str>,
     ) -> BoxFuture<'a, Result<PreparedCliCommand, String>> {
         Box::pin(async move {
             let bin = resolve_binary("gemini").ok_or_else(|| missing_binary_err("gemini"))?;
             let mut c = Command::new(bin);
-            c.arg("-p").arg(full_prompt);
+            let image_files = ImageFiles::prepare(&req.images).await?;
+            let prompt = if let Some(files) = &image_files {
+                c.current_dir(files.directory.path());
+                let references = files.relative_paths().map(|path| format!("@{path}")).collect::<Vec<_>>().join(" ");
+                format!("{references}\n{full_prompt}")
+            } else { full_prompt.to_owned() };
+            c.arg("-p").arg(prompt);
             if let Some(m) = model {
                 c.arg("-m").arg(m);
             }
-            Ok(PreparedCliCommand { command: c, stdin_payload: None, temp_out_file: None })
+            Ok(PreparedCliCommand { command: c, stdin_payload: None, temp_out_file: None, image_files, claude_json_output: false })
         })
     }
 }
@@ -221,7 +289,7 @@ impl CliProviderAdapter for OllamaAdapter {
     fn invocation_hint(&self) -> &'static str { "ollama run <model>" }
     fn prepare_command<'a>(
         &'a self,
-        _req: &'a CliPromptRequest,
+        req: &'a CliPromptRequest,
         full_prompt: &'a str,
         model: Option<&'a str>,
     ) -> BoxFuture<'a, Result<PreparedCliCommand, String>> {
@@ -235,12 +303,39 @@ impl CliProviderAdapter for OllamaAdapter {
                     .next()
                     .unwrap_or_else(|| "llama3.2".to_string()),
             };
+            if !req.images.is_empty() {
+                let info = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    Command::new(&bin).arg("show").arg(&target_model).kill_on_drop(true).output(),
+                ).await.map_err(|_| "Ollama model information timed out")?
+                    .map_err(|error| error.to_string())?;
+                let supports_vision = info.status.success() && String::from_utf8_lossy(&info.stdout)
+                    .lines().any(|line| line.trim().eq_ignore_ascii_case("vision"));
+                if !supports_vision {
+                    return Err(format!("Select an installed vision-capable Ollama model to analyze images. {target_model} does not advertise vision support."));
+                }
+            }
             let mut c = Command::new(bin);
             c.arg("run").arg(target_model);
+            if let Some(effort) = valid_reasoning_effort(req.reasoning_effort.as_deref()) {
+                let think = match effort {
+                    "enabled" => "true",
+                    "none" => "false",
+                    value => value,
+                };
+                c.arg(format!("--think={think}")).arg("--hidethinking");
+            }
+            let image_files = ImageFiles::prepare(&req.images).await?;
+            let prompt = if let Some(files) = &image_files {
+                c.current_dir(files.directory.path());
+                format!("{full_prompt}\n{}", files.relative_paths().collect::<Vec<_>>().join(" "))
+            } else { full_prompt.to_owned() };
             Ok(PreparedCliCommand {
                 command: c,
-                stdin_payload: Some(full_prompt.to_string()),
+                stdin_payload: Some(prompt),
                 temp_out_file: None,
+                image_files,
+                claude_json_output: false,
             })
         })
     }
@@ -255,15 +350,29 @@ impl CliProviderAdapter for OpenCodeAdapter {
     fn invocation_hint(&self) -> &'static str { "opencode run <prompt>" }
     fn prepare_command<'a>(
         &'a self,
-        _req: &'a CliPromptRequest,
+        req: &'a CliPromptRequest,
         full_prompt: &'a str,
-        _model: Option<&'a str>,
+        model: Option<&'a str>,
     ) -> BoxFuture<'a, Result<PreparedCliCommand, String>> {
         Box::pin(async move {
             let bin = resolve_binary("opencode").ok_or_else(|| missing_binary_err("opencode"))?;
             let mut c = Command::new(bin);
-            c.arg("run").arg(full_prompt);
-            Ok(PreparedCliCommand { command: c, stdin_payload: None, temp_out_file: None })
+            c.arg("run");
+            let image_files = ImageFiles::prepare(&req.images).await?;
+            if let Some(files) = &image_files {
+                for path in &files.paths {
+                    c.arg("--file").arg(path);
+                }
+            }
+            c.arg(full_prompt);
+            if let Some(model) = model {
+                let selected = match valid_reasoning_effort(req.reasoning_effort.as_deref()) {
+                    Some(effort) => format!("{}#{effort}", model.split('#').next().unwrap_or(model)),
+                    None => model.to_owned(),
+                };
+                c.arg("--model").arg(selected);
+            }
+            Ok(PreparedCliCommand { command: c, stdin_payload: None, temp_out_file: None, image_files, claude_json_output: false })
         })
     }
 }
@@ -292,10 +401,18 @@ impl CliProviderAdapter for CustomAdapter {
                 );
             }
             let bin = resolve_binary(tokens[0]).ok_or_else(|| missing_binary_err(tokens[0]))?;
+            if !req.images.is_empty() && !tokens.contains(&"{images}") {
+                return Err("This custom CLI needs a {images} argument in its command template to receive image files.".into());
+            }
+            let image_files = ImageFiles::prepare(&req.images).await?;
             let mut c = Command::new(bin);
             let mut substituted = false;
             for tok in &tokens[1..] {
-                if *tok == "{prompt}" {
+                if *tok == "{images}" {
+                    if let Some(files) = &image_files {
+                        c.args(&files.paths);
+                    }
+                } else if *tok == "{prompt}" {
                     c.arg(full_prompt);
                     substituted = true;
                 } else if tok.contains("{prompt}") {
@@ -313,6 +430,8 @@ impl CliProviderAdapter for CustomAdapter {
                     Some(full_prompt.to_string())
                 },
                 temp_out_file: None,
+                image_files,
+                claude_json_output: false,
             })
         })
     }

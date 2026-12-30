@@ -8,7 +8,155 @@ use reqwest::Client;
 use scraper::{Html, Selector};
 use std::time::Duration;
 
-pub async fn fetch_generic_html_article(client: &Client, url: &str) -> Result<ClippedArticle, String> {
+const MAX_REMOTE_PDF_BYTES: usize = 50 * 1024 * 1024; // 50 MB cap
+
+pub async fn fetch_via_jina_reader(client: &Client, url: &str) -> Result<ClippedArticle, String> {
+    let domain = extract_domain(url);
+    let jina_url = format!("https://r.jina.ai/{}", url);
+    let resp = client
+        .get(&jina_url)
+        .header("Accept", "text/plain")
+        .header("X-Return-Format", "markdown")
+        .send()
+        .await
+        .map_err(|e| format!("Jina Reader failed for {}: {}", url, e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Jina Reader returned HTTP {}", resp.status()));
+    }
+
+    let raw = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed reading Jina Reader response: {}", e))?;
+
+    let mut title = domain.clone();
+    let mut body_lines: Vec<&str> = Vec::new();
+    let mut in_body = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !in_body {
+            if let Some(rest) = trimmed.strip_prefix("Title:") {
+                let t = rest.trim();
+                if !t.is_empty() {
+                    title = t.to_string();
+                }
+                continue;
+            }
+            if trimmed.starts_with("URL Source:")
+                || trimmed.starts_with("Published Time:")
+                || trimmed.starts_with("Markdown Content:")
+            {
+                if trimmed.starts_with("Markdown Content:") {
+                    in_body = true;
+                }
+                continue;
+            }
+            if !trimmed.is_empty() {
+                in_body = true;
+                body_lines.push(line);
+            }
+        } else {
+            body_lines.push(line);
+        }
+    }
+
+    let markdown = body_lines.join("\n").trim().to_string();
+    let word_count = markdown.split_whitespace().count();
+    if word_count < 10 {
+        return Err("Jina Reader returned empty content".to_string());
+    }
+
+    let excerpt: String = markdown
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| l.len() >= 30 && !l.starts_with('#') && !l.starts_with("!["))
+        .unwrap_or(&markdown)
+        .chars()
+        .take(260)
+        .collect();
+
+    Ok(ClippedArticle {
+        title,
+        url: url.to_string(),
+        domain,
+        source_kind: "web".to_string(),
+        excerpt,
+        markdown,
+        word_count,
+        fetched_at: Utc::now().to_rfc3339(),
+        outbound_links: Vec::new(),
+        wiki_complete: false,
+    })
+}
+
+pub async fn fetch_remote_pdf(client: &Client, url: &str) -> Result<Vec<u8>, String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err("PDF URL must start with http:// or https://".to_string());
+    }
+
+    let resp = client
+        .get(trimmed)
+        .header("Accept", "application/pdf,application/octet-stream;q=0.9,*/*;q=0.5")
+        .send()
+        .await
+        .map_err(|e| format!("Failed to download PDF from {}: {}", trimmed, e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} while downloading PDF", resp.status()));
+    }
+
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_REMOTE_PDF_BYTES {
+            return Err("Remote PDF exceeds the 50 MB import limit".to_string());
+        }
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading PDF bytes: {}", e))?;
+
+    if bytes.len() > MAX_REMOTE_PDF_BYTES {
+        return Err("Remote PDF exceeds the 50 MB import limit".to_string());
+    }
+
+    if bytes.len() < 5 || !bytes.starts_with(b"%PDF-") {
+        return Err(
+            "Target URL did not return a direct PDF file (it may require a publisher login or redirect through an HTML page)."
+                .to_string(),
+        );
+    }
+
+    Ok(bytes.to_vec())
+}
+
+pub async fn fetch_generic_html_article(
+    client: &Client,
+    url: &str,
+    use_jina_fallback: bool,
+) -> Result<ClippedArticle, String> {
+    let direct_result = fetch_direct_html_article(client, url).await;
+    match direct_result {
+        Ok(article) if article.word_count >= 60 || !use_jina_fallback => Ok(article),
+        Ok(thin_article) => match fetch_via_jina_reader(client, url).await {
+            Ok(jina_article) if jina_article.word_count > thin_article.word_count => Ok(jina_article),
+            _ => Ok(thin_article),
+        },
+        Err(direct_err) => {
+            if use_jina_fallback {
+                if let Ok(jina_article) = fetch_via_jina_reader(client, url).await {
+                    return Ok(jina_article);
+                }
+            }
+            Err(direct_err)
+        }
+    }
+}
+
+async fn fetch_direct_html_article(client: &Client, url: &str) -> Result<ClippedArticle, String> {
     let domain = extract_domain(url);
     let resp = client
         .get(url)

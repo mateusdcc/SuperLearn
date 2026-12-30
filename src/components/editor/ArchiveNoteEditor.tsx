@@ -1,23 +1,24 @@
+import { ensurePassageAnchors } from "@/lib/passageAnchors";
+import { runCommandAction } from "@/lib/commandActions";
+import { NoteMathLivePreview } from "./NoteMathLivePreview";
+import { NoteMathExtension, noteMathKey } from "@/plugins/notes/math/noteMathExtension";
+import { NoteTableExtension } from "@/plugins/notes/table/noteTableExtension";
+import { NoteMenus, useNoteMenus } from "./useNoteMenus";
 import { MarkdownChecklist } from "@/lib/tiptapMarkdownChecklist";
 import { VaultMentionExtension } from "@/lib/tiptapVaultMention";
 import {
   collectVaultMentionCandidates,
-  detectMentionTriggerInEditor,
-  filterVaultMentionCandidates,
   navigateToVaultMention,
-  type MentionTriggerMatch,
-  type VaultMentionCandidate,
 } from "@/lib/vaultMentions";
 import { normalizeMarkdownChecklists } from "@/lib/noteSubgoals";
 import { navigateWorkspace } from "@/lib/workspaceNavigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useEditor, EditorContent } from "@tiptap/react";
+import { useEditor, EditorContent, type Editor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Placeholder from "@tiptap/extension-placeholder";
-import Highlight from "@tiptap/extension-highlight";
+import { PassageBlocks, PassageHighlight, PassageLink, toggleNotePassageHighlight, useNotePassageLocator } from "@/plugins/passages/notePassages";
 import TaskList from "@tiptap/extension-task-list";
 import TaskItem from "@tiptap/extension-task-item";
-import { VaultMentionMenu } from "./VaultMentionMenu";
 import {
   Archive,
   ArrowUpRight,
@@ -85,9 +86,6 @@ export function ArchiveNoteEditor({
   const [newOutputDraft, setNewOutputDraft] = useState("");
 
   // @mention autocomplete state (vault-wide, with inside-archive items prioritized)
-  const [mentionState, setMentionState] = useState<MentionTriggerMatch | null>(null);
-  const [mentionIdx, setMentionIdx] = useState(0);
-
   const lastCommittedTitleRef = useRef(archive.title);
   useEffect(() => {
     if (archive.title !== lastCommittedTitleRef.current) {
@@ -143,44 +141,21 @@ export function ArchiveNoteEditor({
     [cases, sessions, activeCaseId, archive.id]
   );
 
-  const filteredCandidates = useMemo(() => {
-    if (!mentionState) return [];
-    return filterVaultMentionCandidates(vaultCandidates, mentionState.query, 12);
-  }, [vaultCandidates, mentionState]);
+  const menus = useNoteMenus(vaultCandidates);
+  const mathRef = useRef({ settings: appSettings.noteMath });
+  mathRef.current = { settings: appSettings.noteMath };
 
   const resolvedOutputs = useMemo(
     () => resolveArchiveOutputs(archive.id, session.archives || [], true),
     [archive.id, session.archives]
   );
 
-  // Refs for TipTap handleKeyDown so zero stale closures
-  const mentionStateRef = useRef(mentionState);
-  mentionStateRef.current = mentionState;
-  const filteredRef = useRef(filteredCandidates);
-  filteredRef.current = filteredCandidates;
-  const mentionIdxRef = useRef(mentionIdx);
-  mentionIdxRef.current = mentionIdx;
-  const insertMentionRef = useRef<
-    (cand: VaultMentionCandidate | ArchiveMentionCandidate) => void
-  >(() => {});
-
-  const detectMentionTrigger = useCallback(
-    (ed: NonNullable<ReturnType<typeof useEditor>>) => {
-      const match = detectMentionTriggerInEditor(ed);
-      if (match) {
-        setMentionState(match);
-        setMentionIdx(0);
-      } else {
-        setMentionState(null);
-      }
-    },
-    []
-  );
-
-  const editor = useEditor({
+  const editor: Editor | null = useEditor({
     extensions: [
       StarterKit,
-      Highlight,
+      PassageHighlight,
+      PassageBlocks,
+      PassageLink,
       TaskList,
       TaskItem.configure({
         nested: true,
@@ -188,78 +163,44 @@ export function ArchiveNoteEditor({
       }),
       MarkdownChecklist,
       VaultMentionExtension,
+      NoteTableExtension.configure({ editorId: archive.id }),
+      NoteMathExtension.configure({ readSettings: () => mathRef.current }),
       Placeholder.configure({
         placeholder:
-          "Write your full archive summary... Type @ to mention anything in your vault.",
+          "Write your full archive summary... Type @ to mention anything in your vault or / to insert a block.",
       }),
     ],
-    content: normalizeMarkdownChecklists(archive.html),
+    content: normalizeMarkdownChecklists(ensurePassageAnchors(archive.html)),
     onUpdate: ({ editor: ed }) => {
       scheduleCommit({ html: ed.getHTML() });
-      detectMentionTrigger(ed);
+      menus.detect(ed);
     },
+    onFocus: ({ editor: ed }) => menus.detect(ed),
     onSelectionUpdate: ({ editor: ed }) => {
-      detectMentionTrigger(ed);
+      menus.detect(ed);
     },
     onBlur: () => {
+      menus.close();
       flushPending();
     },
     editorProps: {
-      handleKeyDown: (_view, event) => {
-        const ms = mentionStateRef.current;
-        const list = filteredRef.current;
-        if (!ms || list.length === 0) return false;
-
-        if (event.key === "ArrowDown") {
-          event.preventDefault();
-          setMentionIdx((i) => (i + 1) % list.length);
-          return true;
-        }
-        if (event.key === "ArrowUp") {
-          event.preventDefault();
-          setMentionIdx((i) => (i - 1 + list.length) % list.length);
-          return true;
-        }
-        if (event.key === "Enter" || event.key === "Tab") {
-          event.preventDefault();
-          const chosen = list[mentionIdxRef.current] || list[0];
-          if (chosen) insertMentionRef.current(chosen);
-          return true;
-        }
-        if (event.key === "Escape") {
-          event.preventDefault();
-          setMentionState(null);
-          return true;
-        }
-        return false;
-      },
+      handleKeyDown: (_view, event) => menus.handleKey(editor, event),
     },
   });
 
-  const insertMention = useCallback(
-    (cand: VaultMentionCandidate | ArchiveMentionCandidate) => {
-      if (!editor) return;
-      const ms = mentionStateRef.current;
-      const chain = editor.chain().focus();
-      if (ms) {
-        chain.deleteRange({ from: ms.from, to: ms.to });
-      }
-      const caseId = "caseId" in cand ? cand.caseId : activeCaseId;
-      chain
-        .insertContent([
-          {
-            type: "vaultMention",
-            attrs: { id: cand.id, label: cand.title, kind: cand.kind, caseId },
-          },
-          { type: "text", text: " " },
-        ])
-        .run();
-      setMentionState(null);
-      flushPending();
-    },
-    [editor, flushPending, activeCaseId]
-  );
-  insertMentionRef.current = insertMention;
+  useNotePassageLocator(editor, archive.id);
+  useEffect(() => {
+    if (editor) return menus.register(archive.id, editor);
+  }, [editor, archive.id]);
+  useEffect(() => {
+    if (editor && !editor.isDestroyed) editor.view.dispatch(editor.state.tr.setMeta(noteMathKey, { refresh: true }));
+  }, [editor, appSettings.noteMath]);
+
+  const insertContainedItem = (candidate: ArchiveMentionCandidate) => {
+    if (!editor) return;
+    menus.insertMention(editor, { ...candidate, caseId: activeCaseId });
+    flushPending();
+  };
 
   const handleAddOutput = (e: React.FormEvent) => {
     e.preventDefault();
@@ -409,7 +350,7 @@ export function ArchiveNoteEditor({
             </ToolBtn>
             <ToolBtn
               active={editor.isActive("highlight")}
-              onClick={() => editor.chain().focus().toggleHighlight().run()}
+              onClick={() => toggleNotePassageHighlight(editor)}
               title="Highlight"
             >
               <Highlighter className="h-3.5 w-3.5" />
@@ -430,18 +371,13 @@ export function ArchiveNoteEditor({
           </div>
         )}
 
-        {/* @-Mention Auto-Complete Dropdown (Vault-wide) */}
-        {mentionState && (
-          <VaultMentionMenu
-            query={mentionState.query}
-            candidates={filteredCandidates}
-            activeIdx={mentionIdx}
-            onHoverIdx={setMentionIdx}
-            onSelect={insertMention}
-            testId="archive-mention-menu"
-            title="Mention anything in vault"
-          />
-        )}
+        <div className="flex gap-1 px-2 py-1 text-xs">
+          <Button size="sm" variant="ghost" onMouseDown={e => e.preventDefault()} onClick={() => runCommandAction("noteCopyBlockLink")}>Copy paragraph link</Button>
+          <Button size="sm" variant="ghost" onMouseDown={e => e.preventDefault()} onClick={() => runCommandAction("noteCopyBlockEmbed")}>Copy embed</Button>
+          <Button size="sm" variant="ghost" onMouseDown={e => e.preventDefault()} onClick={() => runCommandAction("noteCopyHighlightLink")}>Copy highlight link</Button>
+        </div>
+        <NoteMenus editor={editor} menus={menus} mentionTestId="archive-mention-menu" />
+        <NoteMathLivePreview editor={editor} settings={appSettings.noteMath} menuOpen={Boolean(menus.trigger)} />
 
         {/* TipTap Summarization Surface */}
         <div
@@ -631,7 +567,7 @@ export function ArchiveNoteEditor({
                     <button
                       type="button"
                       title={`Insert @${cand.title} mention`}
-                      onClick={() => insertMention(cand)}
+                      onClick={() => insertContainedItem(cand)}
                       className="shrink-0 rounded bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-900 hover:bg-amber-100"
                     >
                       @mention

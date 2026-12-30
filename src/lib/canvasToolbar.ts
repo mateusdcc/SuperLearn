@@ -17,6 +17,7 @@ export const CANVAS_BUTTONS = [
   ["sentences", "In Sentence search"],
   ["note", "New note"],
   ["goal", "New goal"],
+  ["graph", "New Stats node"],
   ["deck", "New flashcard stack"],
   ["image", "Add image"],
   ["pdf", "New PDF node"],

@@ -23,6 +23,8 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 urlencoding = "2"
 base64 = "0.22"
+tempfile = "3"
+presenceforge = { version = "0.3", features = ["tokio-runtime"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

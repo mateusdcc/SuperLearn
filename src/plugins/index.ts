@@ -1,5 +1,8 @@
+import { StatsInspectorView } from "@/plugins/charts/StatsInspectorView";
+import { SplitSpatialNode } from "@/plugins/functions/SplitSpatialNode";
 import { kernel, type SuperLearnPlugin } from "@/kernel";
 import { ensureCoreCommandsRegistered } from "@/lib/commandActions";
+import { GraphSpatialNode } from "@/plugins/charts/GraphSpatialNode";
 import { GroupSectionNode } from "@/plugins/graph/GroupSectionNode";
 import { BrowserArticleNode } from "@/plugins/browser/BrowserArticleNode";
 import { NoteSpatialNode } from "@/plugins/notes/NoteSpatialNode";
@@ -15,6 +18,17 @@ import { ChatSpatialNode } from "@/components/spatial/ChatSpatialNode";
 import { StackNoteNode } from "@/components/spatial/StackNoteNode";
 import { SUBGOALS_AGGREGATOR_KIND } from "@/lib/aggregators";
 import { countNoteTasks, flattenNoteTaskTitles, readNoteTasks } from "@/lib/noteSubgoals";
+import { discordPresencePlugin } from "./discord/presencePlugin";
+
+export const functionPlugin: SuperLearnPlugin = {
+  manifest: { id: "superlearn.functions", name: "Transformative Function Nodes", version: "1.0.0" },
+  register(ctx) {
+    ctx.track(ctx.nodes.register({
+      flowType: "splitFunctionCard", entityKind: "function", label: "Split Function",
+      Component: SplitSpatialNode, order: 16, pluginId: ctx.pluginId,
+    }));
+  },
+};
 
 export const graphPlugin: SuperLearnPlugin = {
   manifest: {
@@ -23,6 +37,17 @@ export const graphPlugin: SuperLearnPlugin = {
     version: "1.0.0",
   },
   register(ctx) {
+    ctx.track(
+      ctx.nodes.register({
+        flowType: "graphCard",
+        entityKind: "graph",
+        label: "Stats Node",
+        Component: GraphSpatialNode,
+        InspectorComponent: StatsInspectorView,
+        order: 15,
+        pluginId: ctx.pluginId,
+      })
+    );
     ctx.track(
       ctx.nodes.register({
         flowType: "sectionGroup",
@@ -227,11 +252,43 @@ export const searchPlugin: SuperLearnPlugin = {
   register(ctx) {
     ctx.track(
       ctx.search.registerTab({
+        id: "harvest",
+        label: "Harvest",
+        placeholder: "Harvest papers, open PDFs, books, Wikipedia & web on any topic…",
+        order: 5,
+        pluginId: ctx.pluginId,
+      })
+    );
+    ctx.track(
+      ctx.search.registerTab({
         id: "wikipedia",
         label: "Wikipedia",
         placeholder: "Search Wikipedia articles across configured languages…",
         order: 10,
         isEnabled: (s) => s.searchEnabledProviders?.wikipedia !== false,
+        pluginId: ctx.pluginId,
+      })
+    );
+    ctx.track(
+      ctx.search.registerTab({
+        id: "papers",
+        label: "Papers",
+        placeholder: "Search OpenAlex (450M+ works), Semantic Scholar & arXiv…",
+        order: 15,
+        isEnabled: (s) =>
+          s.searchEnabledProviders?.openalex !== false ||
+          s.searchEnabledProviders?.semanticScholar !== false ||
+          s.searchEnabledProviders?.arxiv !== false,
+        pluginId: ctx.pluginId,
+      })
+    );
+    ctx.track(
+      ctx.search.registerTab({
+        id: "books",
+        label: "Books",
+        placeholder: "Search textbooks & monographs on Open Library…",
+        order: 18,
+        isEnabled: (s) => s.searchEnabledProviders?.books !== false,
         pluginId: ctx.pluginId,
       })
     );
@@ -327,6 +384,7 @@ export const aggregatorsPlugin: SuperLearnPlugin = {
 
 export const BUILTIN_PLUGINS: SuperLearnPlugin[] = [
   graphPlugin,
+  functionPlugin,
   browserPlugin,
   chatPlugin,
   notesPlugin,
@@ -337,6 +395,7 @@ export const BUILTIN_PLUGINS: SuperLearnPlugin[] = [
   mediaPlugin,
   pdfPlugin,
   searchPlugin,
+  discordPresencePlugin,
 ];
 
 let pluginsBootstrapped = false;

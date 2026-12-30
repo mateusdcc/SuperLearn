@@ -1,9 +1,11 @@
+import { importNoteMarkdown } from "@/plugins/notes/table/tableHtml";
+import { isMathRenderer, resolveNoteMathSettings } from "@/types/noteMath";
 import { BUILTIN_CASES } from "@/data/cases";
 import { getPlatform, isTauriRuntime } from "@/kernel/platform";
 import { getChatSettings } from "@/lib/chatSettings";
 import { DEFAULT_CLI_SETTINGS, normalizeCliSettings } from "@/services/cliProvider";
 import { getCardOwnerArchiveId } from "@/lib/archiveUtils";
-import { escapeHtml, uid } from "@/lib/utils";
+import { uid } from "@/lib/utils";
 import type {
   AppSettings,
   ArchiveNodeModel,
@@ -81,6 +83,7 @@ export const createVaultSlice: StoreSliceCreator<VaultSlice> = (
           loadedSettings = {
             ...DEFAULT_APP_SETTINGS,
             ...cfg.appSettings,
+            noteMath: resolveNoteMathSettings(cfg.appSettings.noteMath),
             chat: getChatSettings(cfg.appSettings.chat),
             hotkeys: { ...DEFAULT_HOTKEYS, ...(cfg.appSettings.hotkeys || {}) },
           };
@@ -119,6 +122,7 @@ export const createVaultSlice: StoreSliceCreator<VaultSlice> = (
           loadedSettings = {
             ...DEFAULT_APP_SETTINGS,
             ...ws.appSettings,
+            noteMath: resolveNoteMathSettings(ws.appSettings.noteMath),
             chat: getChatSettings(ws.appSettings.chat),
             hotkeys: { ...DEFAULT_HOTKEYS, ...(ws.appSettings.hotkeys || {}) },
           };
@@ -146,12 +150,8 @@ export const createVaultSlice: StoreSliceCreator<VaultSlice> = (
         const notes: FieldNote[] = folder.notes.map((n) => ({
           id: n.id || uid("note"),
           title: n.title || "Untitled Note",
-          html: n.body
-            ? n.body
-                .split(/\n{2,}/)
-                .map((p) => `<p>${escapeHtml(p).replace(/\n/g, "<br/>")}</p>`)
-                .join("")
-            : "<p></p>",
+          html: importNoteMarkdown(n.body || ""),
+          mathRenderer: isMathRenderer(n.mathRenderer) ? n.mathRenderer : undefined,
           plainText: n.body || "",
           tags: Array.isArray(n.tags) ? n.tags : [],
           color: (COLOR_CYCLE.includes(n.color as CardColor) ? n.color : "sage") as CardColor,
@@ -591,6 +591,8 @@ export const createVaultSlice: StoreSliceCreator<VaultSlice> = (
 
       const movedNotes = srcSession.notes.filter((n) => allMovedIds.has(n.id));
       const movedSources = srcSession.sources.filter((s) => allMovedIds.has(s.id));
+      const movedGraphs = (srcSession.graphs || []).filter((g) => allMovedIds.has(g.id));
+      const movedFunctions = (srcSession.functions || []).filter((fn) => allMovedIds.has(fn.id));
       const movedGoals = (srcSession.goals || []).filter((g) => allMovedIds.has(g.id));
       const movedFlashcards = (srcSession.flashcards || []).filter((f) => allMovedIds.has(f.id));
       const movedImages = (srcSession.images || []).filter((i) => allMovedIds.has(i.id));
@@ -620,11 +622,14 @@ export const createVaultSlice: StoreSliceCreator<VaultSlice> = (
         ...srcSession,
         notes: srcSession.notes.filter((n) => !allMovedIds.has(n.id)),
         sources: srcSession.sources.filter((s) => !allMovedIds.has(s.id)),
+        graphs: (srcSession.graphs || []).filter((g) => !allMovedIds.has(g.id)),
+        functions: (srcSession.functions || []).filter((fn) => !allMovedIds.has(fn.id)),
         goals: (srcSession.goals || []).filter((g) => !allMovedIds.has(g.id)),
         flashcards: (srcSession.flashcards || []).filter((f) => !allMovedIds.has(f.id)),
         images: (srcSession.images || []).filter((i) => !allMovedIds.has(i.id)),
         pdfs: (srcSession.pdfs || []).filter((p) => !allMovedIds.has(p.id)),
         symlinks: (srcSession.symlinks || []).filter((sy) => !allMovedIds.has(sy.id)),
+        bookmarks: (srcSession.bookmarks || []).filter((id) => !allMovedIds.has(id)),
         archives: (srcSession.archives || [])
           .filter((a) => !movedArchIds.has(a.id))
           .map((a) => ({
@@ -647,11 +652,14 @@ export const createVaultSlice: StoreSliceCreator<VaultSlice> = (
         ...dstSession,
         notes: [...movedNotes, ...dstSession.notes],
         sources: [...movedSources, ...dstSession.sources],
+        graphs: [...movedGraphs, ...(dstSession.graphs || [])],
+        functions: [...movedFunctions, ...(dstSession.functions || [])],
         goals: [...movedGoals, ...(dstSession.goals || [])],
         flashcards: [...movedFlashcards, ...(dstSession.flashcards || [])],
         images: [...movedImages, ...(dstSession.images || [])],
         pdfs: [...movedPdfs, ...(dstSession.pdfs || [])],
         symlinks: [...movedSymlinks, ...(dstSession.symlinks || [])],
+        bookmarks: [...(srcSession.bookmarks || []).filter((id) => allMovedIds.has(id)), ...(dstSession.bookmarks || [])],
         archives: [...updatedDstArchives, ...movedArchives],
         edges: [...dstSession.edges, ...movedEdges],
         cardLayouts: { ...dstSession.cardLayouts, ...movedLayouts },
@@ -715,6 +723,7 @@ export const createVaultSlice: StoreSliceCreator<VaultSlice> = (
 
     let nextSrc = {
       ...srcSession,
+      bookmarks: (srcSession.bookmarks || []).filter((id) => id !== itemId),
       archives: (srcSession.archives || []).map((a) => ({
         ...a,
         memberIds: a.memberIds.filter((m) => m !== itemId),
@@ -728,6 +737,7 @@ export const createVaultSlice: StoreSliceCreator<VaultSlice> = (
 
     let nextDst = {
       ...dstSession,
+      bookmarks: srcSession.bookmarks?.includes(itemId) ? [itemId, ...(dstSession.bookmarks || [])] : (dstSession.bookmarks || []),
       archives: (dstSession.archives || []).map((a) =>
         targetArchiveId && a.id === targetArchiveId && !a.memberIds.includes(itemId)
           ? { ...a, memberIds: [...a.memberIds, itemId] }
@@ -747,6 +757,11 @@ export const createVaultSlice: StoreSliceCreator<VaultSlice> = (
       if (!item) return false;
       nextSrc = { ...nextSrc, sources: srcSession.sources.filter((s) => s.id !== itemId) };
       nextDst = { ...nextDst, sources: [item, ...dstSession.sources] };
+    } else if (kind === "graph") {
+      const item = (srcSession.graphs || []).find((g) => g.id === itemId);
+      if (!item) return false;
+      nextSrc = { ...nextSrc, graphs: (srcSession.graphs || []).filter((g) => g.id !== itemId) };
+      nextDst = { ...nextDst, graphs: [item, ...(dstSession.graphs || [])] };
     } else if (kind === "goal") {
       const item = (srcSession.goals || []).find((g) => g.id === itemId);
       if (!item) return false;

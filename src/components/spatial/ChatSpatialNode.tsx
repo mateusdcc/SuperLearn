@@ -1,3 +1,4 @@
+import { CHAT_SKILLS, type ChatSkill } from "@/lib/chatSkills";
 import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { type Node, type NodeProps } from "@xyflow/react";
 import {
@@ -51,6 +52,7 @@ export const ChatSpatialNode = React.memo(function ChatSpatialNode({
 }: NodeProps<Node<ChatNodeData>>) {
   const { source } = data;
   const session = useInvestigationStore((state) => state.getActiveSession());
+  const sessions = useInvestigationStore((state) => state.sessions);
   const readerDetail = useContext(CanvasReaderDetail);
   const progress = useSyncExternalStore(
     (listener) => subscribeToChat(id, listener),
@@ -89,15 +91,18 @@ export const ChatSpatialNode = React.memo(function ChatSpatialNode({
     captureSelection,
     handleHighlightSelection,
     handleExtract,
+    copySelection,
   } = useSourceTextSelection(source, data.onAddHighlight, data.onExtractQuote);
 
   const references = useMemo(
-    () => getChatReferences(session).filter((item) => item.id !== id),
-    [session, id]
+    () => getChatReferences(session, sessions).filter((item) => item.id !== id),
+    [session, sessions, id]
   );
   const activeMention = suggesting
     ? /(?:^|\s)@("[^"\n]*|[\p{Letter}\p{Number}_.-]*)$/u.exec(prompt.slice(0, caret))
     : null;
+  const slashMatch = suggesting ? /^\s*(\/[a-z]*)$/i.exec(prompt.slice(0, caret)) : null;
+  const skills = slashMatch ? CHAT_SKILLS.filter((skill) => skill.command.startsWith(slashMatch[1].toLowerCase())) : [];
   const query = activeMention?.[1].replace(/^"/, "").toLowerCase();
   const suggestions =
     query === undefined
@@ -110,6 +115,7 @@ export const ChatSpatialNode = React.memo(function ChatSpatialNode({
           )
           .slice(0, 7);
 
+  const suggestionCount = skills.length || suggestions.length;
   const answer = progress?.pending
     ? parseChatAnswer(progress.text, readChatModifiers(progress.prompt, references).titles).main
     : source.markdown;
@@ -153,6 +159,23 @@ export const ChatSpatialNode = React.memo(function ChatSpatialNode({
     return () => window.removeEventListener("superlearn:edit-chat", onEdit);
   }, [id, source.id, source.chat?.prompt, activeResult?.prompt, data.collapsed, data.onToggleCollapse, clearSelection]);
 
+  useEffect(() => {
+    const onSkill = (event: Event) => {
+      const detail = (event as CustomEvent<{ id: string; command: ChatSkill["command"] }>).detail;
+      if (detail.id !== id || readChatProgress(id)?.pending) return;
+      if (data.collapsed) data.onToggleCollapse(source.id);
+      setEditing(true);
+      setPrompt((value) => `${detail.command} ${value.replace(/^\s*\/(research|papers|explain)\s*/i, "")}`);
+      setSuggesting(false);
+      requestAnimationFrame(() => {
+        input.current?.focus();
+        input.current?.setSelectionRange(input.current.value.length, input.current.value.length);
+      });
+    };
+    window.addEventListener("superlearn:chat-skill", onSkill);
+    return () => window.removeEventListener("superlearn:chat-skill", onSkill);
+  }, [id, data.collapsed, data.onToggleCollapse, source.id]);
+
   const handleMarkdownLinkClick = useCallback(
     (url: string, label: string) => {
       data.onSpawnLink(source.id, url, label);
@@ -188,6 +211,17 @@ export const ChatSpatialNode = React.memo(function ChatSpatialNode({
     requestAnimationFrame(() => {
       input.current?.focus();
       input.current?.setSelectionRange(start + mention.length, start + mention.length);
+    });
+  }
+
+  function insertSkill(skill: ChatSkill) {
+    if (!slashMatch || !skill) return;
+    const value = skill.command + " " + prompt.slice(caret).trimStart();
+    setPrompt(value);
+    setSuggesting(false);
+    requestAnimationFrame(() => {
+      input.current?.focus();
+      input.current?.setSelectionRange(skill.command.length + 1, skill.command.length + 1);
     });
   }
 
@@ -395,7 +429,7 @@ export const ChatSpatialNode = React.memo(function ChatSpatialNode({
                 <textarea
                   ref={input}
                   value={prompt}
-                  placeholder="Ask about your connected cards…"
+                  placeholder="Ask about your cards, or type / for AI skills…"
                   aria-label="Chat prompt"
                   aria-autocomplete="list"
                   autoComplete="off"
@@ -409,25 +443,27 @@ export const ChatSpatialNode = React.memo(function ChatSpatialNode({
                   }}
                   onClick={(event) => {
                     setCaret(event.currentTarget.selectionStart ?? 0);
+                    setSuggestIndex(0);
                     setSuggesting(true);
                   }}
                   onKeyDown={(event) => {
-                    if (suggestions.length && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+                    if (suggestionCount && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
                       event.preventDefault();
                       setSuggestIndex(
-                        (suggestIndex + (event.key === "ArrowDown" ? 1 : -1) + suggestions.length) %
-                          suggestions.length
+                        (suggestIndex + (event.key === "ArrowDown" ? 1 : -1) + suggestionCount) %
+                          suggestionCount
                       );
                     } else if (
-                      suggestions.length &&
+                      suggestionCount &&
                       (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey))
                     ) {
                       event.preventDefault();
-                      insertMention(suggestIndex);
+                      if (skills.length) insertSkill(skills[suggestIndex]);
+                      else insertMention(suggestIndex);
                     } else if (event.key === "Escape") {
                       event.preventDefault();
                       event.stopPropagation();
-                      if (suggestions.length) {
+                      if (suggestionCount) {
                         setSuggesting(false);
                       } else if (hasResults) {
                         cancelEdit();
@@ -438,6 +474,18 @@ export const ChatSpatialNode = React.memo(function ChatSpatialNode({
                     }
                   }}
                 />
+                {skills.length > 0 && (
+                  <div role="listbox" aria-label="AI skills" className="absolute inset-x-3 top-14 z-10 rounded-lg border bg-white p-1 shadow-md">
+                    {skills.map((skill, index) => (
+                      <button key={skill.id} type="button" role="option" aria-selected={index === suggestIndex}
+                        className="block w-full rounded px-2 py-1.5 text-left text-xs aria-selected:bg-violet-50 hover:bg-violet-50"
+                        onMouseDown={(event) => event.preventDefault()} onClick={() => insertSkill(skill)}>
+                        <span className="font-mono font-semibold text-violet-700">{skill.command}</span>
+                        <span className="ml-2 text-zinc-500">{skill.description}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {suggestions.length > 0 && (
                   <div
                     role="listbox"
@@ -514,6 +562,7 @@ export const ChatSpatialNode = React.memo(function ChatSpatialNode({
                       {answer && (
                         <RichMarkdown
                           content={answer}
+                          aiMath
                           className="prose-xs leading-relaxed"
                           highlights={progress?.pending ? undefined : source.highlights}
                           onLinkClick={handleMarkdownLinkClick}
@@ -525,7 +574,7 @@ export const ChatSpatialNode = React.memo(function ChatSpatialNode({
                       )}
                       {progress?.pending && (
                         <span role="status" className="text-xs text-violet-700">
-                          {answer ? "Generating…" : "Gathering context and generating…"}
+                          {answer ? "Generating…" : progress.phase || "Gathering context and generating…"}
                         </span>
                       )}
                       {!progress?.pending && !answer && (
@@ -544,6 +593,7 @@ export const ChatSpatialNode = React.memo(function ChatSpatialNode({
                     activeHighlight={activeHighlight}
                     onHighlightSelection={handleHighlightSelection}
                     onExtract={handleExtract}
+            onCopySelection={copySelection}
                     onExtractQuote={data.onExtractQuote}
                     onRemoveHighlight={data.onRemoveHighlight}
                     onDismissActiveHighlight={() => setActiveHighlight(null)}

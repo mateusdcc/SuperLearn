@@ -1,3 +1,4 @@
+import { resolveSymlinkTarget } from "@/lib/bookmarks";
 import { navigateWorkspace, queueWorkspaceNavigation } from "@/lib/workspaceNavigation";
 import React, {
   memo,
@@ -13,6 +14,7 @@ import { createPortal } from "react-dom";
 import { useInView } from "framer-motion";
 import {
   Archive,
+  ChartColumn,
   ArrowUpRight,
   ChevronDown,
   ChevronRight,
@@ -406,6 +408,7 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
           matches(source) ||
           source.domain.toLowerCase().includes(normalizedFilter)
       ) ?? [];
+    const scopedGraphs = scope?.graphs.filter(matches) ?? [];
     const scopedGoals = scope?.goals.filter(matches) ?? [];
     const scopedFlashcards =
       scope?.flashcards.filter(
@@ -415,17 +418,7 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
     const scopedImages = scope?.images.filter(matches) ?? [];
     const scopedPdfs = scope?.pdfs.filter(matches) ?? [];
     const scopedSymlinks = (scope?.symlinks ?? []).map((sym) => {
-      const targetSess = sessions[sym.targetCaseId];
-      const liveTitle =
-        sym.alias ||
-        targetSess?.notes.find((n) => n.id === sym.targetId)?.title ||
-        targetSess?.sources.find((s) => s.id === sym.targetId)?.title ||
-        (targetSess?.goals || []).find((g) => g.id === sym.targetId)?.title ||
-        (targetSess?.flashcards || []).find((f) => f.id === sym.targetId)?.title ||
-        (targetSess?.images || []).find((i) => i.id === sym.targetId)?.title ||
-        (targetSess?.pdfs || []).find((p) => p.id === sym.targetId)?.title ||
-        (targetSess?.archives || []).find((a) => a.id === sym.targetId)?.title ||
-        "Missing Target";
+      const liveTitle = sym.alias || resolveSymlinkTarget(sym, sessions)?.title || "Missing Target";
       return { sym, title: liveTitle };
     }).filter(({ title }) => title.toLowerCase().includes(normalizedFilter));
 
@@ -534,6 +527,28 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
         ),
       ] as const),
 
+      ...scopedGraphs.map((graph) => [
+        graph.id,
+        () => (
+          <ExplorerFileRow
+            key={graph.id}
+            selected={false}
+            icon={<ChartColumn className="h-3.5 w-3.5 text-indigo-600" />}
+            title={graph.title}
+            onDragStart={(e) => startDragItem(e, { kind: "graph", itemId: graph.id, sourceCaseId: rootDef.id, title: graph.title })}
+            onClick={() => navigateWorkspace({ caseId: rootDef.id, archiveId: scopeArchiveId, mode: "canvas" }, () => {
+              setSelectedCanvasIds([graph.id]);
+              useInvestigationStore.getState().setSelectedItem({ type: "graph", id: graph.id });
+              useInvestigationStore.getState().setRightPanelOpen(true);
+              window.dispatchEvent(new CustomEvent("superlearn:focus-node", { detail: { nodeId: graph.id } }));
+            })}
+            onContextMenu={(e) => {
+              e.preventDefault(); e.stopPropagation();
+              setMenuTarget({ kind: "file", x: e.clientX, y: e.clientY, fileKind: "graph", itemId: graph.id, title: graph.title, rootDef, scopeArchiveId });
+            }}
+          />
+        ),
+      ] as const),
       ...scopedGoals.map((g) => [
         g.id,
         () => (
@@ -737,7 +752,7 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
             selected={false}
             icon={<Link2 className="h-3.5 w-3.5 text-indigo-600/85" />}
             title={symTitle}
-            badge="↗"
+            badge={sym.bookmark ? "Bookmark" : "↗"}
             onDragStart={(e) =>
               startDragItem(e, {
                 kind: "symlink",
@@ -747,12 +762,14 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
               })
             }
             onClick={() => {
-              const targetSess = sessions[sym.targetCaseId];
-              const ownerArchId = targetSess
-                ? getCardOwnerArchiveId(sym.targetId, targetSess.archives || [])
-                : null;
+              const target = resolveSymlinkTarget(sym, sessions);
+              if (!target) return void toast.info("Original node not found");
+              const targetSess = sessions[target.caseId];
+              const ownerArchId = target.kind === "group"
+                ? targetSess.groups.find((group) => group.id === target.id)?.archiveId ?? null
+                : getCardOwnerArchiveId(sym.targetId, targetSess.archives || []);
               navigateWorkspace(
-                { caseId: sym.targetCaseId, archiveId: ownerArchId, mode: "canvas" },
+                { caseId: target.caseId, archiveId: ownerArchId, mode: "canvas" },
                 () => {
                   setSelectedCanvasIds([sym.targetId]);
                   if (sym.targetKind === "note") openInspector("note", sym.targetId);
@@ -1604,12 +1621,14 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
                       (x) => x.id === menuTarget.itemId
                     );
                     if (!sym) return;
-                    const targetSess = sessions[sym.targetCaseId];
-                    const ownerArchId = targetSess
-                      ? getCardOwnerArchiveId(sym.targetId, targetSess.archives || [])
-                      : null;
+                    const target = resolveSymlinkTarget(sym, sessions);
+                    if (!target) return void toast.info("Original node not found");
+                    const targetSess = sessions[target.caseId];
+                    const ownerArchId = target.kind === "group"
+                      ? targetSess.groups.find((group) => group.id === target.id)?.archiveId ?? null
+                      : getCardOwnerArchiveId(sym.targetId, targetSess.archives || []);
                     navigateWorkspace(
-                      { caseId: sym.targetCaseId, archiveId: ownerArchId, mode: "canvas" },
+                      { caseId: target.caseId, archiveId: ownerArchId, mode: "canvas" },
                       () => {
                         setSelectedCanvasIds([sym.targetId]);
                         if (sym.targetKind === "note") openInspector("note", sym.targetId);
@@ -1664,7 +1683,7 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
                 )
               }
             />
-            {menuTarget.fileKind !== "symlink" && (
+            {menuTarget.fileKind !== "symlink" && menuTarget.fileKind !== "graph" && (
               <SidebarMenuItem
                 icon={<Link2 className="h-3.5 w-3.5 text-indigo-600" />}
                 label="Create symlink in…"
@@ -1751,6 +1770,9 @@ export const ResearchSidebar = memo(function ResearchSidebar() {
                   } else if (menuTarget.fileKind === "source") {
                     removeSource(menuTarget.itemId);
                     toast.info("Deleted web note");
+                  } else if (menuTarget.fileKind === "graph") {
+                    useInvestigationStore.getState().deleteCanvasItems([menuTarget.itemId]);
+                    toast.info("Deleted graph");
                   } else if (menuTarget.fileKind === "goal") {
                     deleteGoalNode(menuTarget.itemId);
                     toast.info("Deleted goal card");

@@ -1,3 +1,4 @@
+import { ensurePassageAnchors } from "@/lib/passageAnchors";
 import {
   getCardOwnerArchiveId,
   getVisibleCardIdSet,
@@ -133,6 +134,7 @@ export const createArchivesSlice: StoreSliceCreator<ArchivesSlice> = (
       : session.sources.some(({ id }) => id === cardId) ? "source"
       : session.pdfs.some(({ id }) => id === cardId) ? "pdf"
       : session.images.some(({ id }) => id === cardId) ? "image"
+      : session.graphs.some(({ id }) => id === cardId) ? "graph"
       : session.goals.some(({ id }) => id === cardId) ? "goal"
       : session.flashcards.some(({ id }) => id === cardId) ? "flashcard"
       : session.symlinks.some(({ id }) => id === cardId) ? "symlink" : null;
@@ -173,10 +175,10 @@ export const createArchivesSlice: StoreSliceCreator<ArchivesSlice> = (
     get().updateCardLayout(cardId, { hideStackOutput: hidden });
   },
 
-  toggleSourceSection: (sourceId) => {
+  toggleSourceSection: (sourceId, recordHistory = true) => {
     const source = get().getActiveSession().sources.find(({ id }) => id === sourceId);
     if (!source?.sectionView) return;
-    pushCheckpointInternal("change article section view");
+    if (recordHistory) pushCheckpointInternal("change article section view");
     const sectionView = { ...source.sectionView, showFull: !source.sectionView.showFull };
     updateActiveSession((session) => ({
       ...session, sources: session.sources.map((item) => item.id === sourceId ? { ...item, sectionView } : item),
@@ -263,6 +265,8 @@ export const createArchivesSlice: StoreSliceCreator<ArchivesSlice> = (
     for (const s of session.sources) titleMap.set(s.id, s.title);
     for (const n of session.notes) titleMap.set(n.id, n.title);
     for (const g of session.goals || []) titleMap.set(g.id, g.title);
+    for (const g of session.graphs || []) titleMap.set(g.id, g.title);
+    for (const fn of session.functions || []) titleMap.set(fn.id, "Split function");
     for (const f of session.flashcards || []) titleMap.set(f.id, f.title);
     for (const a of existingArchives) titleMap.set(a.id, a.title);
 
@@ -517,6 +521,7 @@ export const createArchivesSlice: StoreSliceCreator<ArchivesSlice> = (
           ? {
               ...a,
               ...patch,
+              html: patch.html !== undefined ? ensurePassageAnchors(patch.html) : a.html,
               plainText:
                 patch.html !== undefined
                   ? stripHtml(patch.html)

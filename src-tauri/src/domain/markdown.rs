@@ -56,10 +56,24 @@ pub fn parse_frontmatter(raw: &str) -> (HashMap<String, String>, String) {
 
 
 pub fn html_to_markdown_simple(html: &str, plain_fallback: &str) -> String {
-    if html.trim().is_empty() {
-        return plain_fallback.to_string();
+    // Native note tables are self-contained HTML blocks with typed columns and view settings.
+    let mut parts = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find("<table data-note-table=\"") {
+        let Some(end) = rest[start..].find("</table>").map(|end| start + end + "</table>".len()) else {
+            break;
+        };
+        parts.push(convert_plain_html(&rest[..start]));
+        parts.push(rest[start..end].to_string());
+        rest = &rest[end..];
     }
-    let mut out = html.to_string();
+    parts.push(convert_plain_html(rest));
+    let result = parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
+    if result.is_empty() { plain_fallback.to_string() } else { result }
+}
+
+fn convert_plain_html(html: &str) -> String {
+    let mut out = preserve_passage_markup(html);
     // Preserve images in clean Markdown syntax with relative vault paths
     let mut result = String::new();
     let mut cursor = out.as_str();
@@ -116,17 +130,23 @@ pub fn html_to_markdown_simple(html: &str, plain_fallback: &str) -> String {
         out = out.replace(from, to);
     }
 
-    // Strip any remaining HTML tags cleanly
+    // Keep generated passage anchors while removing other HTML.
     let mut stripped = String::with_capacity(out.len());
-    let mut in_tag = false;
-    for ch in out.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => stripped.push(ch),
-            _ => {}
+    let mut rest = out.as_str();
+    while let Some(start) = rest.find('<') {
+        stripped.push_str(&rest[..start]);
+        let tag = &rest[start..];
+        if let Some(end) = tag.find('>') {
+            if tag.starts_with("<!--sl:block:") || tag.starts_with("<!--sl:highlight:") {
+                stripped.push_str(&tag[..=end]);
+            }
+            rest = &tag[end + 1..];
+        } else {
+            rest = tag;
+            break;
         }
     }
+    stripped.push_str(rest);
 
     let decoded = stripped
         .replace("&amp;", "&")
@@ -150,12 +170,52 @@ pub fn html_to_markdown_simple(html: &str, plain_fallback: &str) -> String {
             lines.push(line.trim_end());
         }
     }
-    let final_md = lines.join("\n").trim().to_string();
-    if final_md.is_empty() {
-        plain_fallback.to_string()
-    } else {
-        final_md
+    lines.join("\n").trim().to_string()
+}
+
+/// Keep durable links and anchors in the readable Markdown mirror of a vault note.
+fn preserve_passage_markup(html: &str) -> String {
+    let mut output = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        output.push_str(&rest[..start]);
+        let tag_rest = &rest[start..];
+        let Some(end) = tag_rest.find('>') else {
+            output.push_str(tag_rest);
+            return output;
+        };
+        let tag = &tag_rest[..=end];
+        let after = &tag_rest[end + 1..];
+        if tag.starts_with("<span ") {
+            if let Some(href) = extract_html_attr(tag, "data-passage-link") {
+                if href.starts_with("superlearn://passage?") {
+                    if let Some(close) = after.find("</span>") {
+                        let label = after[..close].replace('[', "\\[").replace(']', "\\]");
+                        let embed = extract_html_attr(tag, "data-passage-embed").as_deref() == Some("true");
+                        if embed { output.push('!'); }
+                        output.push_str(&format!("[{}]({})", label, href));
+                        rest = &after[close + "</span>".len()..];
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(id) = extract_html_attr(tag, "data-passage-block") {
+            let name = tag[1..].split_whitespace().next().unwrap_or("");
+            if matches!(name, "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre") {
+                output.push_str(&format!("<!--sl:block:{}--><{}>", id, name));
+            } else {
+                output.push_str(tag);
+            }
+        } else if let Some(id) = extract_html_attr(tag, "data-passage-highlight") {
+            output.push_str(&format!("<!--sl:highlight:{}--><mark>", id));
+        } else {
+            output.push_str(tag);
+        }
+        rest = after;
     }
+    output.push_str(rest);
+    output
 }
 
 fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
@@ -172,6 +232,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preserves_passage_links_and_ids_in_markdown() {
+        let html = r#"<p data-passage-block="block-1">Read <mark data-passage-highlight="hl-1">this</mark> <span data-passage-link="superlearn://passage?kind=pdf&amp;card=pdf-1" data-passage-embed="false">source</span></p>"#;
+        assert_eq!(html_to_markdown_simple(html, ""), "<!--sl:block:block-1-->Read <!--sl:highlight:hl-1-->==this== [source](superlearn://passage?kind=pdf&card=pdf-1)");
+    }
+
+    #[test]
     fn sanitizes_filesystem_names() {
         assert_eq!(sanitize_fs_name("Hello / World: Test?", "fallback"), "Hello - World- Test");
         assert_eq!(sanitize_fs_name("   ...  ", "fallback"), "fallback");
@@ -183,6 +249,13 @@ mod tests {
         let (meta, body) = parse_frontmatter(raw);
         assert_eq!(meta.get("title").map(String::as_str), Some("Sample Note"));
         assert_eq!(body.trim(), "Body text here.");
+    }
+
+    #[test]
+    fn retains_note_tables_and_math_in_markdown() {
+        let table = r#"<table data-note-table="{&quot;columns&quot;:[]}"><tbody><tr><td>A</td></tr></tbody></table>"#;
+        let html = format!("<p>$x &lt; y$</p>{table}<p>End</p>");
+        assert_eq!(html_to_markdown_simple(&html, ""), format!("$x < y$\n\n{table}\n\nEnd"));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { AiModelControl, AiReasoningControl } from "../AiProviderControls";
 import React from "react";
 import {
   Check,
@@ -81,12 +82,12 @@ export function buildAiSettings(ctx: SettingsBuilderContext): SettingSearchEntry
     cliProviders,
     scanningCli,
     handleRescanCli,
-    customModelEditing,
-    setCustomModelEditing,
     fileInputRef,
     handleExportWorkspace,
     handleImportFile,
     clearHistory,
+    customModelEditing,
+    setCustomModelEditing,
     resetAppSettings,
     resetActiveCase,
   } = ctx;
@@ -154,100 +155,21 @@ export function buildAiSettings(ctx: SettingsBuilderContext): SettingSearchEntry
             title="Model"
             description="Shared model for Chat Nodes and AI Organize. Pick an auto-detected model or enter a custom model id."
           >
-            {(() => {
-              if (cliSettings.mode === "endpoint") {
-                return (
-                  <TextInput
-                    aria-label="AI provider model"
-                    value={cliSettings.modelOverride}
-                    onChange={(e) =>
-                      updateCliSettings({ modelOverride: e.target.value })
-                    }
-                    placeholder="Auto-detect from endpoint"
-                    className="w-56"
-                  />
-                );
-              }
-              const targetProvider =
-                cliProviders.find((p) => p.id === cliSettings.mode) ||
-                cliProviders.find((p) => p.id === activeResolved.providerId) ||
-                cliProviders.find((p) => p.available) ||
-                cliProviders[0];
-              const detectedModels = targetProvider?.models || [];
-              const isCustom =
-                customModelEditing ||
-                (Boolean(cliSettings.modelOverride) &&
-                  !detectedModels.includes(cliSettings.modelOverride));
-
-              if (detectedModels.length === 0) {
-                return (
-                  <TextInput
-                    aria-label="Model override"
-                    value={cliSettings.modelOverride}
-                    onChange={(e) =>
-                      updateCliSettings({ modelOverride: e.target.value })
-                    }
-                    placeholder="e.g. llama3.2 or sonnet"
-                    className="w-52"
-                  />
-                );
-              }
-
-              return (
-                <div className="flex flex-col items-end gap-1.5">
-                  <Select
-                    value={
-                      isCustom
-                        ? "__custom__"
-                        : cliSettings.modelOverride || "__default__"
-                    }
-                    onValueChange={(v) => {
-                      if (v === "__default__") {
-                        setCustomModelEditing(false);
-                        updateCliSettings({ modelOverride: "" });
-                      } else if (v === "__custom__") {
-                        setCustomModelEditing(true);
-                      } else {
-                        setCustomModelEditing(false);
-                        updateCliSettings({ modelOverride: v });
-                      }
-                    }}
-                  >
-                    <SelectTrigger
-                      aria-label="AI provider model"
-                      className="w-56"
-                    >
-                      <SelectValue placeholder="Provider default" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="__default__">
-                        Provider default ({targetProvider?.binary || "auto"})
-                      </SelectItem>
-                      {detectedModels.map((m) => (
-                        <SelectItem key={m} value={m}>
-                          {m}
-                        </SelectItem>
-                      ))}
-                      <SelectItem value="__custom__">Custom model…</SelectItem>
-                    </SelectContent>
-                  </Select>
-
-                  {isCustom && (
-                    <TextInput
-                      aria-label="Custom model name"
-                      value={cliSettings.modelOverride}
-                      onChange={(e) =>
-                        updateCliSettings({
-                          modelOverride: e.target.value,
-                        })
-                      }
-                      placeholder="Enter custom model id"
-                      className="w-56 font-mono text-[11px]"
-                    />
-                  )}
-                </div>
-              );
-            })()}
+            <AiModelControl settings={cliSettings} providers={cliProviders} update={updateCliSettings}
+              customMode={customModelEditing} onCustomModeChange={setCustomModelEditing} />
+          </SettingRow>
+        ),
+      },
+      {
+        id: "ai-reasoning-level",
+        section: "ai",
+        title: "Reasoning level",
+        description: "Choose how much effort the active AI model uses on each request.",
+        keywords: "reasoning thinking effort low medium high codex antigravity chat",
+        render: () => (
+          <SettingRow key="ai-reasoning-level" title="Reasoning level"
+            description="Choose how much effort the active AI model uses on each request. Levels depend on the provider and model.">
+            <AiReasoningControl settings={cliSettings} providers={cliProviders} update={updateCliSettings} />
           </SettingRow>
         ),
       },
@@ -311,13 +233,13 @@ export function buildAiSettings(ctx: SettingsBuilderContext): SettingSearchEntry
               id: "ai-custom-cli",
               section: "ai" as SettingsSectionId,
               title: "Custom CLI template",
-              description: "Use {prompt} placeholder or stdin piping.",
+              description: "Use {prompt} or stdin for text, and {images} for image file arguments.",
               keywords: "custom cli command template shell",
               render: () => (
                 <SettingRow
                   key="ai-custom-cli"
                   title="Custom CLI template"
-                  description="Use {prompt} placeholder or stdin piping."
+                  description="Use {prompt} or stdin for text, and {images} for image file arguments."
                 >
                   <TextInput
                     value={cliSettings.customCommand}

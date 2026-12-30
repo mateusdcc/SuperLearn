@@ -34,7 +34,8 @@ export interface PdfPageSurfaceProps {
   onSetActiveHighlight: (id: string | null) => void;
   onSelectionCaptured: (sel: PendingSelection | null) => void;
   onCropComplete: (rect: { x: number; y: number; w: number; h: number }) => void;
-  onExtractQuote: (text: string) => void;
+  onExtractQuote: (text: string, highlightId?: string) => void;
+  onCopyHighlight: (highlight: PdfHighlight, embed?: boolean) => void;
   onRemoveHighlight: (hlId: string) => void;
   onOpenContextMenu: (
     x: number,
@@ -65,6 +66,7 @@ export function PdfPageSurface({
   onSelectionCaptured,
   onCropComplete,
   onExtractQuote,
+  onCopyHighlight,
   onRemoveHighlight,
   onOpenContextMenu,
   onRegisterCanvas,
@@ -384,7 +386,7 @@ export function PdfPageSurface({
                   <button
                     type="button"
                     onClick={() => {
-                      onExtractQuote(hl.text);
+                      onExtractQuote(hl.text, hl.id);
                       onSetActiveHighlight(null);
                     }}
                     className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-medium text-zinc-800 hover:bg-zinc-100"
@@ -392,6 +394,8 @@ export function PdfPageSurface({
                     <Quote className="h-2.5 w-2.5" />
                     To Note
                   </button>
+                  <button type="button" title="Copy passage link" onClick={() => onCopyHighlight(hl)} className="rounded px-1 py-0.5 hover:bg-zinc-100">Link</button>
+                  <button type="button" title="Copy passage embed" onClick={() => onCopyHighlight(hl, true)} className="rounded px-1 py-0.5 hover:bg-zinc-100">Embed</button>
                   <button
                     type="button"
                     aria-label="Delete PDF highlight"

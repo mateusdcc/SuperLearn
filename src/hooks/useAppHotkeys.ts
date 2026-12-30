@@ -37,6 +37,7 @@ const CANVAS_LOCAL_SINGLE_KEYS = new Set<CommandActionId>([
 export function useAppHotkeys() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       // Do not fire shortcuts while Settings → Hotkeys is recording a new keybind
       if (document.body.dataset.recordingHotkey === "true") return;
 

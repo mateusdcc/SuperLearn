@@ -1,5 +1,7 @@
 pub mod process;
 pub mod providers;
+mod acp;
+mod images;
 
 use crate::domain::models::{CliPromptRequest, CliPromptResponse, CliProviderInfo};
 use crate::plugins::cli::process::{extended_path_env, strip_ansi};
@@ -64,6 +66,22 @@ impl CliRegistry {
 
     pub async fn run_prompt(&self, req: CliPromptRequest) -> CliPromptResponse {
         let started = Instant::now();
+        if !req.images.is_empty() {
+            let provider_id = req.provider_id.clone();
+            let mut output = String::new();
+            let result = self.stream_prompt_with(req, |text| {
+                output.push_str(&text);
+                Ok(())
+            }).await;
+            return CliPromptResponse {
+                ok: result.is_ok(),
+                provider_id,
+                output,
+                stderr: String::new(),
+                duration_ms: started.elapsed().as_millis() as u64,
+                error: result.err(),
+            };
+        }
         let timeout_secs = req.timeout_secs.unwrap_or(120).clamp(10, 300);
 
         let Some(adapter) = self.adapters.iter().find(|a| a.id() == req.provider_id) else {
@@ -91,7 +109,8 @@ impl CliRegistry {
         let stdin_payload = prepared.stdin_payload;
         let temp_out_file = prepared.temp_out_file;
 
-        cmd.env("PATH", extended_path_env())
+        cmd.kill_on_drop(true)
+            .env("PATH", extended_path_env())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(if stdin_payload.is_some() {
@@ -201,7 +220,7 @@ impl CliRegistry {
         mut emit: F,
     ) -> Result<(), String>
     where
-        F: FnMut(String) -> Result<(), String>,
+        F: FnMut(String) -> Result<(), String> + Send,
     {
         let timeout_secs = req.timeout_secs.unwrap_or(180).clamp(10, 300);
 
@@ -210,6 +229,12 @@ impl CliRegistry {
         };
 
         let full_prompt = format_full_prompt(&req);
+        if !req.images.is_empty() {
+            if let Some(stream) = adapter.stream_images(&req, &full_prompt, &mut emit) {
+                return tokio::time::timeout(Duration::from_secs(timeout_secs), stream).await
+                    .map_err(|_| format!("CLI timed out after {} seconds", timeout_secs))?;
+            }
+        }
         let model = req
             .model
             .as_deref()
@@ -220,8 +245,11 @@ impl CliRegistry {
         let mut cmd = prepared.command;
         let stdin_payload = prepared.stdin_payload;
         let temp_out_file = prepared.temp_out_file;
+        let _image_files = prepared.image_files;
+        let claude_json_output = prepared.claude_json_output;
 
-        cmd.env("PATH", extended_path_env())
+        cmd.kill_on_drop(true)
+            .env("PATH", extended_path_env())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(if stdin_payload.is_some() {
@@ -248,7 +276,7 @@ impl CliRegistry {
         }
 
         // Adapters like Codex write the clean final response to a temp output file.
-        if temp_out_file.is_some() {
+        if temp_out_file.is_some() || claude_json_output {
             let waited = tokio::time::timeout(
                 Duration::from_secs(timeout_secs),
                 child.wait_with_output(),
@@ -270,7 +298,14 @@ impl CliRegistry {
                         .filter(|s| !s.is_empty());
                     cleanup_temp(&temp_out_file);
 
-                    let final_output = file_content.unwrap_or(stdout_str);
+                    let final_output = if claude_json_output {
+                        if !output.status.success() && !stderr_str.is_empty() {
+                            return Err(stderr_str);
+                        }
+                        images::claude_result(&stdout_str)?
+                    } else {
+                        file_content.unwrap_or(stdout_str)
+                    };
                     if output.status.success() && !final_output.is_empty() {
                         if final_output.len() > MAX_STREAM_OUTPUT_BYTES {
                             return Err("The Chat response exceeded the output limit".to_string());
@@ -368,6 +403,9 @@ impl CliRegistry {
         })
         .await;
 
+        if !matches!(&stream_result, Ok(Ok(_))) {
+            let _ = child.kill().await;
+        }
         let stderr_str = match stderr_handle {
             Some(handle) => handle.await.unwrap_or_default(),
             None => String::new(),
@@ -485,8 +523,10 @@ mod tests {
                 CliPromptRequest {
                     provider_id: "custom".to_string(),
                     prompt: "hello from shared cli".to_string(),
+                    images: Vec::new(),
                     system_prompt: None,
                     model: None,
+                    reasoning_effort: None,
                     custom_command: Some("cat".to_string()),
                     timeout_secs: Some(15),
                 },

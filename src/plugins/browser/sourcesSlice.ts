@@ -3,6 +3,8 @@ import { createChatDescription, getActiveChatResultIndex, getChatResults } from 
 import { computeShortestHandles } from "@/lib/shortestHandles";
 import { uid } from "@/lib/utils";
 import type {
+  ArchiveNodeModel,
+  ClippedArticle,
   CanvasCardLayout,
   CardColor,
   ChatResultEntry,
@@ -20,6 +22,17 @@ import {
   stackSpawnedSiblings,
 } from "@/kernel/store/sessionHelpers";
 import type { SourcesSlice, StoreSliceCreator } from "@/kernel/store/types";
+
+function researchSource(article: ClippedArticle): EvidenceSource {
+  return {
+    id: uid("src"), clippedAt: new Date().toISOString(),
+    title: article.title, url: article.url, domain: article.domain,
+    sourceKind: article.source_kind === "wikipedia" || article.source_kind === "arxiv" ? article.source_kind : "web",
+    excerpt: article.excerpt, markdown: article.markdown, wordCount: article.word_count,
+    linkedSubgoalIds: [], pinnedToCanvas: true, outboundLinks: article.outbound_links,
+    wikiComplete: article.wiki_complete,
+  };
+}
 
 export const createSourcesSlice: StoreSliceCreator<SourcesSlice> = (
   set,
@@ -102,17 +115,92 @@ export const createSourcesSlice: StoreSliceCreator<SourcesSlice> = (
         },
       };
     });
+    let archives = newIds.length && owner ? session.archives.map((archive) => archive.id === owner
+      ? { ...archive, memberIds: [...archive.memberIds, ...newIds] } : archive) : session.archives;
+    let layouts = newIds.length ? stackSpawnedSiblings(id, cards, session.groups) : { ...session.cardLayouts };
+    const materials: EvidenceSource[] = [];
+    let researchStackId: string | undefined;
+    if (result.researchArticles?.length) {
+      const parentStack = archives.find((archive) => archive.id === owner && archive.stack);
+      const existing = new Map(session.sources.filter((item) => parentStack?.memberIds.includes(item.id) && item.url)
+        .map((item) => [item.url, item.id]));
+      const resourceIds = result.researchArticles.map((article) => {
+        const previous = existing.get(article.url);
+        if (previous) return previous;
+        const material = researchSource(article);
+        materials.push(material);
+        layouts[material.id] = { x: 0, y: 0, width: 430, height: 410, color: "white" };
+        existing.set(article.url, material.id);
+        return material.id;
+      });
+      // Keep the research inputs available to downstream Chat nodes and result history.
+      const updatedChat = sources.find((source) => source.id === id)!;
+      const contextIds = [...new Set([...result.contextIds, ...resourceIds])];
+      if (updatedChat.chat) {
+        updatedChat.chat.contextIds = contextIds;
+        const entries = updatedChat.chat.results!;
+        entries[entries.length - 1] = { ...entries[entries.length - 1], contextIds };
+      }
+      if (parentStack) {
+        researchStackId = parentStack.id;
+        archives = archives.map((archive) => archive.id === parentStack.id
+          ? { ...archive, memberIds: [...new Set([id, ...archive.memberIds, ...resourceIds])],
+              stack: { ...archive.stack, activeMemberId: id } }
+          : archive);
+      } else {
+        const now = new Date().toISOString();
+        const stack: ArchiveNodeModel = {
+          id: uid("arch"), title: updatedChat.title, html: "", plainText: "", outputs: [],
+          showInheritedOutputs: false, memberIds: [id, ...resourceIds], parentArchiveId: owner,
+          stack: { activeMemberId: id }, createdAt: now, updatedAt: now,
+        };
+        researchStackId = stack.id;
+        const layout = layouts[id];
+        layouts[stack.id] = { ...layout, x: layout?.x ?? position.x, y: layout?.y ?? position.y,
+          width: Math.max(480, layout?.width ?? 430), height: Math.max(540, (layout?.height ?? 380) + 80),
+          color: layout?.color ?? "white", collapsed: false };
+        if (layout) layouts[id] = { ...layout, groupId: undefined, collapsed: false };
+        archives = [...archives.map((archive) => archive.id === owner
+          ? { ...archive, memberIds: archive.memberIds.map((member) => member === id ? stack.id : member) }
+          : archive), stack];
+      }
+    }
     const next = {
       ...session,
-      sources: [...sources, ...descriptions.filter(({ id: childId }) => newIds.includes(childId))],
+      sources: [...sources, ...descriptions.filter(({ id: childId }) => newIds.includes(childId)), ...materials],
       edges,
-      cardLayouts: newIds.length ? stackSpawnedSiblings(id, cards, session.groups) : session.cardLayouts,
-      archives: newIds.length && owner ? session.archives.map((archive) => archive.id === owner
-        ? { ...archive, memberIds: [...archive.memberIds, ...newIds] } : archive) : session.archives,
+      cardLayouts: layouts,
+      archives,
       lastUpdated: new Date().toISOString(),
     };
-    set({ sessions: { ...state.sessions, [scope.caseId]: next } });
+    set({ sessions: { ...state.sessions, [scope.caseId]: next },
+      ...(researchStackId && state.activeCaseId === scope.caseId && state.activeArchiveId === owner
+        ? { selectedCanvasIds: [researchStackId] } : {}) });
     triggerVaultSync();
+  },
+
+  appendResearchArticles: (articles, pos) => {
+    const session = get().getActiveSession();
+    const owner = get().activeArchiveId;
+    const existing = new Set(session.sources.filter((source) => getCardOwnerArchiveId(source.id, session.archives) === owner).map((source) => source.url));
+    const added = articles.flatMap((article) => {
+      if (existing.has(article.url)) return [];
+      existing.add(article.url);
+      return [researchSource(article)];
+    });
+    if (!added.length) return [];
+    pushCheckpointInternal("append research sources");
+    updateActiveSession((cur) => ({
+      ...cur, sources: [...cur.sources, ...added],
+      cardLayouts: { ...cur.cardLayouts, ...Object.fromEntries(added.map((source, index) => [source.id, {
+        x: pos.x + (index % 3) * 470, y: pos.y + Math.floor(index / 3) * 450,
+        width: 430, height: 410, color: "white", notePanelOpen: false,
+      }])) },
+      archives: cur.archives.map((archive) => archive.id === owner
+        ? { ...archive, memberIds: [...archive.memberIds, ...added.map(({ id }) => id)] } : archive),
+    }));
+    set({ selectedCanvasIds: [added[0].id] });
+    return added;
   },
 
   cycleChatResult: (sourceId, deltaOrIndex, absolute = false) => {
@@ -657,19 +745,22 @@ export const createSourcesSlice: StoreSliceCreator<SourcesSlice> = (
     return get().extractQuoteToNote(sourceId, text);
   },
 
-  addSourceHighlight: (sourceId, text, color = "yellow") => {
+  addSourceHighlight: (sourceId, text, color = "yellow", occurrence, requestedEntryId, recordHistory = true) => {
     const clean = text.replace(/\s+/g, " ").trim().slice(0, 600);
     if (clean.length < 3) return null;
     const session = get().getActiveSession();
     const src = session.sources.find((s) => s.id === sourceId);
     if (!src) return null;
 
+    const stackEntryId = requestedEntryId ?? src.stackEntries?.[src.activeStackIndex ?? 0]?.id;
+    const fullArticle = src.sectionView ? Boolean(src.sectionView.showFull) : undefined;
     const existing = (src.highlights || []).find(
-      (h) => h.text.toLowerCase() === clean.toLowerCase()
+      h => h.text.toLowerCase() === clean.toLowerCase() && (h.occurrence ?? 0) === (occurrence ?? 0) &&
+        h.stackEntryId === stackEntryId && (h.fullArticle ?? false) === (fullArticle ?? false)
     );
     if (existing) {
       if (existing.color !== color) {
-        pushCheckpointInternal("recolor highlight");
+        if (recordHistory) pushCheckpointInternal("recolor highlight");
         updateActiveSession((cur) => ({
           ...cur,
           sources: cur.sources.map((s) => {
@@ -697,10 +788,13 @@ export const createSourcesSlice: StoreSliceCreator<SourcesSlice> = (
       return { ...existing, color };
     }
 
-    pushCheckpointInternal("highlight text");
+    if (recordHistory) pushCheckpointInternal("highlight text");
     const created: SourceHighlight = {
       id: uid("hl"),
       text: clean,
+      occurrence,
+      stackEntryId,
+      fullArticle,
       color,
       createdAt: new Date().toISOString(),
     };

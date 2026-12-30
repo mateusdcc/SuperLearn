@@ -1,13 +1,17 @@
 import React, { useLayoutEffect, useMemo, useRef } from "react";
-import ReactMarkdown, { Components } from "react-markdown";
+import ReactMarkdown, { Components, defaultUrlTransform } from "react-markdown";
+import { parsePassageLink } from "@/plugins/passages/passageModel";
+import { openPassage } from "@/plugins/passages/passageNavigation";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import rehypeHighlight from "rehype-highlight";
 import { HighlightColor, SourceHighlight } from "@/types/investigation";
 import { cn } from "@/lib/utils";
+import { remarkAiMath } from "./remarkAiMath";
 
 const REMARK_PLUGINS = [remarkGfm, remarkMath];
+const AI_REMARK_PLUGINS = [...REMARK_PLUGINS, remarkAiMath];
 const REHYPE_PLUGINS = [rehypeKatex, rehypeHighlight];
 
 const HIGHLIGHT_CLASSES: Record<HighlightColor, string> = {
@@ -19,6 +23,7 @@ const HIGHLIGHT_CLASSES: Record<HighlightColor, string> = {
 
 interface RichMarkdownProps {
   content: string;
+  aiMath?: boolean;
   className?: string;
   inverted?: boolean;
   highlights?: SourceHighlight[];
@@ -30,22 +35,25 @@ const MemoMarkdownAst = React.memo(
   function MemoMarkdownAst({
     content,
     components,
+    aiMath,
   }: {
     content: string;
     components?: Components;
+    aiMath: boolean;
   }) {
     return (
       <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
+        remarkPlugins={aiMath ? AI_REMARK_PLUGINS : REMARK_PLUGINS}
         rehypePlugins={REHYPE_PLUGINS}
         components={components}
+        urlTransform={url => parsePassageLink(url) ? url : defaultUrlTransform(url)}
       >
         {content}
       </ReactMarkdown>
     );
   },
   (prev, next) =>
-    prev.content === next.content && prev.components === next.components
+    prev.content === next.content && prev.components === next.components && prev.aiMath === next.aiMath
 );
 
 function unwrapHighlights(root: HTMLElement) {
@@ -77,7 +85,7 @@ function applyHighlightsToDom(root: HTMLElement, highlights: SourceHighlight[]) 
       acceptNode: (node) => {
         const el = node.parentElement;
         if (!el) return NodeFilter.FILTER_REJECT;
-        if (el.closest("mark[data-sl-hl], pre, code, .katex")) {
+        if (el.closest("pre, code, .katex")) {
           return NodeFilter.FILTER_REJECT;
         }
         return node.nodeValue && node.nodeValue.length > 0
@@ -115,7 +123,10 @@ function applyHighlightsToDom(root: HTMLElement, highlights: SourceHighlight[]) 
     }
 
     const haystack = chars.join("");
-    const matchIdx = haystack.indexOf(needle);
+    let matchIdx = haystack.indexOf(needle);
+    for (let i = 0; i < (hl.occurrence ?? 0) && matchIdx !== -1; i++) {
+      matchIdx = haystack.indexOf(needle, matchIdx + needle.length);
+    }
     if (matchIdx === -1) continue;
 
     const matchEnd = matchIdx + needle.length - 1;
@@ -167,6 +178,7 @@ export const RichMarkdown = React.memo(
   function RichMarkdown({
     content,
     className,
+    aiMath = false,
     inverted = false,
     highlights,
     onLinkClick,
@@ -180,7 +192,6 @@ export const RichMarkdown = React.memo(
     const hasLinkHandler = Boolean(onLinkClick);
 
     const components = useMemo<Components | undefined>(() => {
-      if (!hasLinkHandler) return undefined;
       return {
         a: ({ href, children, ...props }) => {
           const label =
@@ -197,9 +208,13 @@ export const RichMarkdown = React.memo(
               data-preview-title={label || undefined}
               onClick={(e) => {
                 if (!href) return;
-                e.preventDefault();
-                e.stopPropagation();
-                linkHandlerRef.current?.(href, label || href);
+                const ref = parsePassageLink(href);
+                if (ref) { e.preventDefault(); e.stopPropagation(); openPassage(ref); return; }
+                if (linkHandlerRef.current) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  linkHandlerRef.current(href, label || href);
+                }
               }}
               className="cursor-pointer rounded-xs bg-blue-50/70 px-0.5 font-medium text-blue-700 underline decoration-blue-300 underline-offset-2 transition-colors hover:bg-blue-100 hover:text-blue-900"
             >
@@ -244,6 +259,7 @@ export const RichMarkdown = React.memo(
     return (
       <div
         ref={containerRef}
+        data-passage-source-text
         onClick={handleContainerClick}
         className={cn(
           "prose prose-sm max-w-none leading-relaxed",
@@ -253,13 +269,14 @@ export const RichMarkdown = React.memo(
           className
         )}
       >
-        <MemoMarkdownAst content={content} components={components} />
+        <MemoMarkdownAst content={content} components={components} aiMath={aiMath} />
       </div>
     );
   },
   (prev, next) =>
     prev.content === next.content &&
     prev.className === next.className &&
+    prev.aiMath === next.aiMath &&
     prev.inverted === next.inverted &&
     prev.highlights === next.highlights &&
     Boolean(prev.onLinkClick) === Boolean(next.onLinkClick) &&

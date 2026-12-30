@@ -21,6 +21,7 @@ import {
   ZoomIn,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { dispatchResearchCanvasAction } from "@/lib/commandActions";
 import { EDGE_KINDS, type CanvasContextMenuActions, type ContextMenuTarget } from "./types";
 import { ColorRow, MenuDivider, MenuItem } from "./primitives";
 
@@ -268,6 +269,18 @@ export function StructureMenus({ target, actions, run, show }: Props) {
               label="Dissolve stack"
               onClick={() => run(() => actions.onUnarchive(target.nodeId))}
             />
+          )}
+          {show("node.delete") && (
+            <>
+              <MenuDivider />
+              <MenuItem
+                icon={<Trash2 className="h-3.5 w-3.5" />}
+                label="Delete stack"
+                shortcut="⌫"
+                danger
+                onClick={() => run(() => dispatchResearchCanvasAction("deleteStack", target.nodeId))}
+              />
+            </>
           )}
         </>
       )}

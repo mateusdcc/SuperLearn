@@ -1,7 +1,17 @@
+import { copyPassageWithToast, getActivePassage } from "@/plugins/passages/clipboard";
+import { openPassageLibrary, runHighlightViewAction } from "@/plugins/passages/libraryState";
+import { SPLIT_RULES, type SplitRuleAction } from "@/plugins/functions/splitRules";
+import { GRAPH_CHART_TYPES, GRAPH_DISPLAY_TOGGLES, type GraphActionId } from "@/plugins/charts/chartActions";
+import { queueAiSourcePrompt } from "@/lib/chatSkills";
+import { CHAT_SKILLS, type ChatSkill } from "@/lib/chatSkills";
+import {
+  NOTE_INSERT_ACTIONS, NOTE_TABLE_ACTIONS, runNoteCommand, type NoteCommandId,
+} from "@/plugins/notes/noteCommands";
 import { toast } from "sonner";
 import { navigateWorkspace, queueWorkspaceNavigation } from "@/lib/workspaceNavigation";
 import type { AppSettings, HotkeyActionId } from "@/types/investigation";
 import { useInvestigationStore } from "@/store/useInvestigationStore";
+import { useDiscordPresenceSettings } from "@/plugins/discord/presenceSettings";
 import {
   emitBridgedCanvasEvent,
   formatHotkeyDisplay,
@@ -23,6 +33,26 @@ export {
 };
 
 export type ResearchCanvasAction =
+  | ChatSkill["id"]
+  | GraphActionId
+  | SplitRuleAction
+  | "openNodesMenu"
+  | "newSelectFunction"
+  | "runSelectFunction"
+  | "deleteSelectFunction"
+  | "selectMetaPart"
+  | "newSplitFunction"
+  | "runSplitFunction"
+  | "deleteSplitFunction"
+  | "detectSplitHeadings"
+  | "cancelSplitScan"
+  | "bookmarkToggle"
+  | "bookmarkRemove"
+  | "bookmarkPlace"
+  | "bookmarkToggleTray"
+  | "bookmarkJump"
+  | "bookmarkDeleteReference"
+  | "newGraph"
   | "newChat"
   | "sendChatPrompt"
   | "editChatPrompt"
@@ -46,22 +76,36 @@ export type ResearchCanvasAction =
   | "nextStackCard"
   | "toggleStackRing"
   | "removeStackCard"
+  | "deleteStack"
   | "searchLiterature"
   | "openSearchSettings";
 
 export type CommandActionId =
   | ResearchCanvasAction
   | HotkeyActionId
+  | NoteCommandId
+  | "copyPassageLink"
+  | "copyPassageEmbed"
+  | "passageBacklinks"
+  | "saveHighlightView"
+  | "deleteHighlightView"
+  | "highlightLibrary"
+  | "openBacklinks"
   | "quickSwitcher"
   | "commandPalette"
   | "searchPdfs"
   | "searchSentences"
+  | "researchHarvest"
+  | "searchPapers"
+  | "searchBooks"
+  | "exploreCitations"
   | "newPdf"
   | "uploadPdf"
   | "addImage"
   | "newFolder"
   | "openFolderMetadata"
   | "aiOrganize"
+  | "aiAddSources"
   | "aiCanvasCommand"
   | "collapseArchive"
   | "undo"
@@ -71,6 +115,9 @@ export type CommandActionId =
   | "toggleSidebar"
   | "toggleInspector"
   | "openSettings"
+  | "openNoteMathSettings"
+  | "openDiscordSettings"
+  | "toggleDiscordPresence"
   | "openVaultManager"
   | "openCaseHub"
   | "openCliSettings"
@@ -87,8 +134,76 @@ export interface CommandActionDef {
   keywords?: string;
 }
 
+const functionActions: CommandActionDef[] = [
+  { id: "openNodesMenu", label: "Open Nodes Menu", description: "Browse categorized canvas nodes", group: "create", defaultShortcut: "" },
+  { id: "newSelectFunction", label: "New Select Meta Node", description: "Choose one chapter, section, page or text block from a connected node", group: "create", defaultShortcut: "", keywords: "function select chapter PDF portion" },
+  { id: "runSelectFunction", label: "Run Select Meta Node", description: "Replace the meta node with its selected part", group: "canvas", defaultShortcut: "" },
+  { id: "selectMetaPart", label: "Select: Choose Next Part", description: "Choose a part in the Select node preview", group: "canvas", defaultShortcut: "" },
+  { id: "deleteSelectFunction", label: "Delete Select Meta Node", description: "Delete the selected Select node", group: "canvas", defaultShortcut: "" },
+  { id: "newSplitFunction", label: "New Split Function Node", description: "Transform a connected document into a stack of sections", group: "create", defaultShortcut: "", keywords: "function transform split chapter PDF" },
+  { id: "runSplitFunction", label: "Run Split Function", description: "Replace the selected Split node with its previewed output stack", group: "canvas", defaultShortcut: "" },
+  { id: "detectSplitHeadings", label: "Split: Detect PDF Text Headings", description: "Scan a PDF for estimated chapter boundaries when no outline exists", group: "canvas", defaultShortcut: "" },
+  { id: "cancelSplitScan", label: "Split: Cancel Heading Scan", description: "Stop the selected function’s text scan", group: "canvas", defaultShortcut: "" },
+  { id: "deleteSplitFunction", label: "Delete Split Function", description: "Delete the selected function without modifying its input", group: "canvas", defaultShortcut: "" },
+  ...SPLIT_RULES.map(({ action, label, description }): CommandActionDef => ({
+    id: action, label: `Split: ${label}`, description, group: "canvas", defaultShortcut: "",
+  })),
+];
+
+const bookmarkActions: CommandActionDef[] = [
+  { id: "bookmarkToggle", label: "Toggle Bookmark on Selected Node", description: "Save or unsave the selected node in the vault bookmark shelf", group: "canvas", defaultShortcut: "", keywords: "bookmark pin reference favorite" },
+  { id: "bookmarkRemove", label: "Unbookmark Selected Node", description: "Remove a saved node from the shelf without deleting references", group: "canvas", defaultShortcut: "" },
+  { id: "bookmarkPlace", label: "Place Bookmark Reference", description: "Place a live reference to the selected or first saved bookmark", group: "create", defaultShortcut: "" },
+  { id: "bookmarkToggleTray", label: "Toggle Bookmark Shelf", description: "Expand or collapse the floating bookmark shelf", group: "canvas", defaultShortcut: "" },
+  { id: "bookmarkJump", label: "Bookmark: Go to Original Node", description: "Jump to the original of a selected bookmark reference", group: "canvas", defaultShortcut: "" },
+  { id: "bookmarkDeleteReference", label: "Bookmark: Remove Reference", description: "Delete only the selected bookmark reference", group: "canvas", defaultShortcut: "" },
+];
+
+const graphActions: CommandActionDef[] = [
+  { id: "newGraph", label: "New Stats Node", description: "Create a read-only canvas visualization with data editable in the inspector", group: "create", defaultShortcut: "", keywords: "graph chart plot visualization data statistics" },
+  ...GRAPH_CHART_TYPES.map(({ id, label }): CommandActionDef => ({
+    id, label: `Stats: ${label === "List" ? "List Visualization" : label + " Chart"}`, description: `Switch the selected graph to a ${label.toLowerCase()} chart`, group: "canvas", defaultShortcut: "",
+  })),
+  ...GRAPH_DISPLAY_TOGGLES.map(({ id, label }): CommandActionDef => ({
+    id, label: `Stats: Toggle ${label}`, description: `Show or hide ${label.toLowerCase()} on the selected Stats chart`, group: "canvas", defaultShortcut: "",
+  })),
+  { id: "graphAddRow", label: "Stats: Add Data Row", description: "Append a row to the selected graph", group: "canvas", defaultShortcut: "" },
+  { id: "graphRemoveRow", label: "Stats: Remove Last Data Row", description: "Remove the last row of the selected graph", group: "canvas", defaultShortcut: "" },
+  { id: "graphToggleData", label: "Stats: Open Inspector", description: "Open the selected Stats node’s data and visualization editor", group: "canvas", defaultShortcut: "" },
+  { id: "graphDelete", label: "Stats: Delete Node", description: "Delete the selected graph", group: "canvas", defaultShortcut: "" },
+];
+
+const noteActions: CommandActionDef[] = [
+  { id: "noteCopyBlockLink", label: "Copy Paragraph Link", description: "Copy a persistent link to this note paragraph", group: "create", defaultShortcut: "" },
+  { id: "noteCopyBlockEmbed", label: "Copy Paragraph Embed", description: "Copy a live paragraph embed to paste into a note", group: "create", defaultShortcut: "" },
+  { id: "noteCopyHighlightLink", label: "Copy Highlight Link", description: "Copy a link to selected or highlighted text in the note", group: "create", defaultShortcut: "" },
+  { id: "noteSlashMenu", label: "Open Note Insert Menu", description: "Browse Markdown blocks, equations, and tables", group: "create", defaultShortcut: "" },
+  { id: "noteMention", label: "Mention Vault Item in Note", description: "Open vault mentions at the note caret", group: "create", defaultShortcut: "" },
+  ...NOTE_INSERT_ACTIONS.map(({ id, label, keywords }): CommandActionDef => ({
+    id, label: `Note: ${label}`, description: `Insert ${label.toLowerCase()} in the open note`,
+    group: "create", defaultShortcut: "", keywords,
+  })),
+  ...NOTE_TABLE_ACTIONS.map(({ id, label }): CommandActionDef => ({
+    id, label, description: `${label} in the active note table`, group: "create", defaultShortcut: "",
+  })),
+];
+
 export const COMMAND_ACTIONS: CommandActionDef[] = [
+  ...graphActions,
+  ...bookmarkActions,
+  ...functionActions,
+  ...CHAT_SKILLS.map((skill): CommandActionDef => ({
+    id: skill.id, label: `Chat: ${skill.command}`, description: skill.description,
+    group: "canvas", defaultShortcut: "", keywords: "AI skill slash command research sources",
+  })),
   // ---- Search & Jump ----
+  { id: "copyPassageLink", label: "Copy Selected Passage Link", description: "Copy a persistent link to the active source or PDF highlight", group: "create", defaultShortcut: "" },
+  { id: "copyPassageEmbed", label: "Copy Selected Passage Embed", description: "Copy an embed for the active highlight", group: "create", defaultShortcut: "" },
+  { id: "passageBacklinks", label: "Show Passage Backlinks", description: "Find references to the active highlight", group: "search", defaultShortcut: "" },
+  { id: "saveHighlightView", label: "Save Highlight Library View", description: "Persist the current highlight search and filters", group: "search", defaultShortcut: "" },
+  { id: "deleteHighlightView", label: "Delete Saved Highlight View", description: "Remove the selected saved filter view", group: "search", defaultShortcut: "" },
+  { id: "highlightLibrary", label: "Open Highlight Library", description: "Search highlights across the vault and manage saved views", group: "search", defaultShortcut: "" },
+  { id: "openBacklinks", label: "Show Backlinks", description: "Find incoming links and references to the selected card", group: "search", defaultShortcut: "" },
   {
     id: "quickSwitcher",
     label: "Universal Quick Switcher (Jump Anywhere)",
@@ -114,6 +229,43 @@ export const COMMAND_ACTIONS: CommandActionDef[] = [
     defaultShortcut: "/",
     legacyHotkeyId: "omnibar",
     keywords: "wikipedia arxiv web search append source omnibar",
+  },
+  {
+    id: "researchHarvest",
+    label: "Research Harvest (Multi-Source Bibliography & Open PDFs)",
+    description:
+      "Harvest Wikipedia, OpenAlex, Semantic Scholar, Open Library books, arXiv, and Web in parallel with 1-click PDF import",
+    group: "search",
+    defaultShortcut: "mod+shift+h",
+    keywords:
+      "harvest bibliography research papers openalex semantic scholar books pdf multilingual searxng",
+  },
+  {
+    id: "searchPapers",
+    label: "Search Scholarly Papers (OpenAlex, Semantic Scholar, arXiv)",
+    description:
+      "Search 450M+ scholarly works with citation counts, TL;DRs, and open-access PDFs",
+    group: "search",
+    defaultShortcut: "",
+    keywords: "papers academic openalex semantic scholar arxiv doi citations pdf",
+  },
+  {
+    id: "searchBooks",
+    label: "Search Books & Monographs (Open Library)",
+    description:
+      "Discover textbooks, monographs, editions, and reference books via Open Library",
+    group: "search",
+    defaultShortcut: "",
+    keywords: "books textbook monograph open library literature reference",
+  },
+  {
+    id: "exploreCitations",
+    label: "Explore Citations & References for Selected Paper",
+    description:
+      "Inspect foundational references and citing papers for the selected source card via OpenAlex",
+    group: "search",
+    defaultShortcut: "",
+    keywords: "citations references citation graph literature tree openalex paper",
   },
   {
     id: "searchPdfs",
@@ -194,6 +346,11 @@ export const COMMAND_ACTIONS: CommandActionDef[] = [
   },
 
   // ---- Canvas & Layout ----
+  {
+    id: "aiAddSources", label: "AI: Add Research Sources",
+    description: "Open the AI helper to discover and append external reading sources",
+    group: "search", defaultShortcut: "", keywords: "research sources papers articles external AI",
+  },
   {
     id: "aiCanvasCommand",
     label: "AI Canvas Command (Generate Cards / Flashcards from Opened Canvas)",
@@ -576,6 +733,14 @@ export const COMMAND_ACTIONS: CommandActionDef[] = [
     defaultShortcut: "",
   },
   {
+    id: "deleteStack",
+    label: "Delete Stack",
+    group: "canvas",
+    description: "Delete the selected stack and all its contained cards (undoable)",
+    defaultShortcut: "",
+    keywords: "remove entire layered stack",
+  },
+  {
     id: "searchLiterature",
     label: "Search Research Literature",
     group: "search",
@@ -587,6 +752,28 @@ export const COMMAND_ACTIONS: CommandActionDef[] = [
     label: "Configure Wikipedia Languages & Providers",
     group: "app",
     description: "Configure search providers and Wikipedia languages",
+    defaultShortcut: "",
+  },
+  ...noteActions,
+  {
+    id: "openDiscordSettings",
+    label: "Open Discord Settings",
+    description: "Configure Discord Rich Presence",
+    group: "app",
+    defaultShortcut: "",
+  },
+  {
+    id: "toggleDiscordPresence",
+    label: "Toggle Discord Rich Presence",
+    description: "Enable or disable sharing your activity with Discord",
+    group: "app",
+    defaultShortcut: "",
+  },
+  {
+    id: "openNoteMathSettings",
+    label: "Open Note Math Settings",
+    description: "Configure LaTeX and Typst for notes",
+    group: "app",
     defaultShortcut: "",
   },
 ];
@@ -613,6 +800,10 @@ export function dispatchResearchCanvasAction(
 
 function createBuiltinCommandHandlers(): Partial<Record<CommandActionId, () => boolean>> {
   const researchCanvasActions: ResearchCanvasAction[] = [
+    ...CHAT_SKILLS.map((skill) => skill.id),
+    ...functionActions.map(({ id }) => id as ResearchCanvasAction),
+    ...bookmarkActions.map(({ id }) => id as ResearchCanvasAction),
+    ...graphActions.map(({ id }) => id as ResearchCanvasAction),
     "newChat",
     "sendChatPrompt",
     "editChatPrompt",
@@ -635,9 +826,19 @@ function createBuiltinCommandHandlers(): Partial<Record<CommandActionId, () => b
     "nextStackCard",
     "toggleStackRing",
     "removeStackCard",
+    "deleteStack",
   ];
 
   const handlers: Partial<Record<CommandActionId, () => boolean>> = {};
+
+  for (const { id } of noteActions) {
+    handlers[id] = () => {
+      const selected = useInvestigationStore.getState().selectedItem;
+      if (runNoteCommand(selected?.id, id as NoteCommandId)) return true;
+      toast.info(id.startsWith("noteTable") ? "Focus a cell in a note table first." : "Open a note first.");
+      return false;
+    };
+  }
 
   for (const action of researchCanvasActions) {
     handlers[action] = () => {
@@ -647,6 +848,20 @@ function createBuiltinCommandHandlers(): Partial<Record<CommandActionId, () => b
   }
 
   Object.assign(handlers, {
+    openDiscordSettings: () => {
+      useInvestigationStore.getState().setSettingsOpen(true, "discord");
+      return true;
+    },
+    toggleDiscordPresence: () => {
+      const enabled = !useDiscordPresenceSettings.getState().enabled;
+      useDiscordPresenceSettings.setState({ enabled });
+      toast.info(enabled ? "Discord Rich Presence enabled" : "Discord Rich Presence disabled");
+      return true;
+    },
+    openNoteMathSettings: () => {
+      useInvestigationStore.getState().setSettingsOpen(true, "editor");
+      return true;
+    },
     openChatSettings: () => {
       useInvestigationStore.getState().setSettingsOpen(true, "ai");
       return true;
@@ -661,6 +876,48 @@ function createBuiltinCommandHandlers(): Partial<Record<CommandActionId, () => b
       const store = useInvestigationStore.getState();
       store.setOmnibarOpen(false);
       store.setSettingsOpen(true, "search");
+      return true;
+    },
+    copyPassageLink: () => {
+      const ref = getActivePassage();
+      if (!ref) { toast.info("Select a highlight first."); return false; }
+      copyPassageWithToast(ref);
+      return true;
+    },
+    copyPassageEmbed: () => {
+      const ref = getActivePassage();
+      if (!ref) { toast.info("Select a highlight first."); return false; }
+      copyPassageWithToast(ref, true);
+      return true;
+    },
+    passageBacklinks: () => {
+      const ref = getActivePassage();
+      if (!ref) { toast.info("Select a highlight first."); return false; }
+      useInvestigationStore.getState().setCommandOpen(false);
+      openPassageLibrary("backlinks", ref.cardId, ref.anchorId);
+      return true;
+    },
+    saveHighlightView: () => {
+      if (runHighlightViewAction("save")) { useInvestigationStore.getState().setCommandOpen(false); return true; }
+      toast.info("Open the highlight library and name a view first.");
+      return false;
+    },
+    deleteHighlightView: () => {
+      if (runHighlightViewAction("remove")) { useInvestigationStore.getState().setCommandOpen(false); return true; }
+      toast.info("Select a saved highlight view first.");
+      return false;
+    },
+    highlightLibrary: () => {
+      useInvestigationStore.getState().setCommandOpen(false);
+      openPassageLibrary("highlights");
+      return true;
+    },
+    openBacklinks: () => {
+      const store = useInvestigationStore.getState();
+      const id = store.selectedItem?.id || store.selectedCanvasIds[0];
+      if (!id) { toast.info("Select a card first."); return false; }
+      store.setCommandOpen(false);
+      openPassageLibrary("backlinks", id);
       return true;
     },
     quickSwitcher: () => {
@@ -679,6 +936,48 @@ function createBuiltinCommandHandlers(): Partial<Record<CommandActionId, () => b
       navigateWorkspace({ mode: "canvas" }, () => {
         useInvestigationStore.getState().setOmnibarOpen(true, "", null, "wikipedia", null);
       });
+      return true;
+    },
+    researchHarvest: () => {
+      navigateWorkspace({ mode: "canvas" }, () => {
+        useInvestigationStore.getState().setOmnibarOpen(true, "", null, "harvest", null);
+      });
+      return true;
+    },
+    searchPapers: () => {
+      navigateWorkspace({ mode: "canvas" }, () => {
+        useInvestigationStore.getState().setOmnibarOpen(true, "", null, "papers", null);
+      });
+      return true;
+    },
+    searchBooks: () => {
+      navigateWorkspace({ mode: "canvas" }, () => {
+        useInvestigationStore.getState().setOmnibarOpen(true, "", null, "books", null);
+      });
+      return true;
+    },
+    exploreCitations: () => {
+      const store = useInvestigationStore.getState();
+      const session = store.getActiveSession();
+      const selectedId =
+        store.selectedCanvasIds[0] ||
+        (store.selectedItem?.type === "source" ? store.selectedItem.id : undefined);
+      const source = selectedId
+        ? session.sources.find((s) => s.id === selectedId)
+        : undefined;
+      if (!source) {
+        toast.info("Select a paper or web source card first to explore its citations");
+        return false;
+      }
+      window.dispatchEvent(
+        new CustomEvent("superlearn:explore-citations", {
+          detail: {
+            sourceId: source.id,
+            identifier: source.url || source.title,
+            title: source.title,
+          },
+        })
+      );
       return true;
     },
     searchPdfs: () => {
@@ -746,6 +1045,13 @@ function createBuiltinCommandHandlers(): Partial<Record<CommandActionId, () => b
         store.setSelectedItem({ type: "folder", id: store.activeCaseId });
       }
       store.setRightPanelOpen(true);
+      return true;
+    },
+    aiAddSources: () => {
+      navigateWorkspace({ mode: "canvas" }, () => {
+        queueAiSourcePrompt();
+        useInvestigationStore.getState().setAiCanvasCommandOpen(true);
+      });
       return true;
     },
     aiCanvasCommand: () => {

@@ -1,4 +1,5 @@
 import React from "react";
+import { useInvestigationStore } from "@/store/useInvestigationStore";
 import { dispatchResearchCanvasAction, runCommandAction } from "@/lib/commandActions";
 import {
   Archive,
@@ -11,6 +12,7 @@ import {
   FileUp,
   FolderMinus,
   FolderPlus,
+  GitBranch,
   Globe,
   Highlighter,
   ImagePlus,
@@ -161,6 +163,29 @@ export function ContentNodeMenus({ target, actions, run, show }: Props) {
                 shortcut="↵"
                 onClick={() =>
                   run(() => actions.onOpenInspector("browser", target.nodeId))
+                }
+              />
+            )}
+            {show("browser.exploreCitations") && !meta.isChat && (
+              <MenuItem
+                icon={<GitBranch className="h-3.5 w-3.5 text-indigo-600" />}
+                label="Explore citations & references…"
+                onClick={() =>
+                  run(() => {
+                    const src = useInvestigationStore
+                      .getState()
+                      .getActiveSession()
+                      .sources.find((s) => s.id === target.nodeId);
+                    window.dispatchEvent(
+                      new CustomEvent("superlearn:explore-citations", {
+                        detail: {
+                          sourceId: target.nodeId,
+                          identifier: src?.url || src?.title || "",
+                          title: src?.title || "Paper",
+                        },
+                      })
+                    );
+                  })
                 }
               />
             )}

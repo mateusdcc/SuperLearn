@@ -235,7 +235,10 @@ export function buildSearchSettings(ctx: SettingsBuilderContext): SettingSearchE
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
+                <SelectItem value="harvest">Harvest (Multi-Source)</SelectItem>
                 <SelectItem value="wikipedia">Wikipedia</SelectItem>
+                <SelectItem value="papers">Papers (OpenAlex / S2)</SelectItem>
+                <SelectItem value="books">Books (Open Library)</SelectItem>
                 <SelectItem value="sentences">In Sentence</SelectItem>
                 <SelectItem value="pdfs">PDFs in here</SelectItem>
                 <SelectItem value="arxiv">arXiv</SelectItem>
@@ -264,6 +267,9 @@ export function buildSearchSettings(ctx: SettingsBuilderContext): SettingSearchE
               {(
                 [
                   ["wikipedia", "Wikipedia"],
+                  ["openalex", "OpenAlex"],
+                  ["semanticScholar", "Semantic Scholar"],
+                  ["books", "Books"],
                   ["arxiv", "arXiv"],
                   ["literature", "Literature"],
                   ["web", "Web"],
@@ -297,6 +303,88 @@ export function buildSearchSettings(ctx: SettingsBuilderContext): SettingSearchE
                 );
               })}
             </div>
+          </SettingRow>
+        ),
+      },
+      {
+        id: "search-searxng-url",
+        section: "search",
+        title: "SearXNG metasearch instance (optional)",
+        description:
+          "Point SuperLearn at a local or self-hosted SearXNG instance (e.g. http://localhost:8888) for Google/Scholar/multi-engine web results with zero API keys.",
+        keywords:
+          "searxng metasearch google scholar web self-hosted docker url search engine harvest",
+        render: () => {
+          const currentUrl = appSettings.searxngUrl || "";
+          return (
+            <div
+              key="search-searxng-url"
+              className="border-b border-zinc-100 py-3.5"
+            >
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <p className="text-xs font-medium text-zinc-900">
+                    SearXNG metasearch instance (optional)
+                  </p>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-500">
+                    Connect a local or self-hosted SearXNG URL (with JSON format
+                    enabled) to power Web &amp; Harvest search across Google,
+                    Scholar, and Portuguese/multilingual sources.
+                  </p>
+                </div>
+                {currentUrl.trim() && (
+                  <span className="shrink-0 rounded-md bg-emerald-50 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-700">
+                    Configured
+                  </span>
+                )}
+              </div>
+              <div className="mt-2.5 flex items-center gap-2">
+                <TextInput
+                  aria-label="SearXNG instance URL"
+                  value={currentUrl}
+                  onChange={(e) =>
+                    updateAppSettings({ searxngUrl: e.target.value })
+                  }
+                  placeholder="http://localhost:8888"
+                  className="h-7 max-w-[320px] font-mono text-[11px]"
+                />
+                {currentUrl.trim() && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2.5 text-[11px]"
+                    onClick={() => updateAppSettings({ searxngUrl: "" })}
+                  >
+                    Clear
+                  </Button>
+                )}
+              </div>
+            </div>
+          );
+        },
+      },
+      {
+        id: "search-jina-reader",
+        section: "search",
+        title: "Jina Reader fallback (r.jina.ai)",
+        description:
+          "Automatically fall back to Jina Reader when a web page is JavaScript-rendered or blocks direct HTML scraping.",
+        keywords:
+          "jina reader markdown scrape fallback js spa clean article fetch",
+        render: () => (
+          <SettingRow
+            key="search-jina-reader"
+            title="Jina Reader fallback (r.jina.ai)"
+            description="Automatically fall back to Jina Reader when a web page is JavaScript-rendered or blocks direct HTML scraping."
+          >
+            <SwitchToggle
+              aria-label="Jina Reader fallback"
+              checked={appSettings.useJinaReaderFallback !== false}
+              onCheckedChange={(v) =>
+                updateAppSettings({ useJinaReaderFallback: v })
+              }
+            />
           </SettingRow>
         ),
       },

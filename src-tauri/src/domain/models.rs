@@ -6,10 +6,35 @@ pub struct SearchResultItem {
     pub title: String,
     pub url: String,
     pub snippet: String,
-    pub source_kind: String, // "wikipedia" | "arxiv" | "web"
+    pub source_kind: String, // "wikipedia" | "arxiv" | "openalex" | "semantic_scholar" | "books" | "searxng" | "web"
     pub domain: String,
     pub authors: Option<String>,
     pub published: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doi: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue: Option<String>,
+    #[serde(default)]
+    pub open_access: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tldr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openalex_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperCitationsResponse {
+    pub paper_title: String,
+    pub paper_url: String,
+    pub doi: Option<String>,
+    pub openalex_id: Option<String>,
+    pub citation_count: Option<u64>,
+    pub references: Vec<SearchResultItem>,
+    pub citations: Vec<SearchResultItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,12 +82,17 @@ pub struct LinkPreviewData {
     pub source_kind: String, // "wikipedia" | "discussion" | "web"
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct EnabledWebProviders {
     pub wikipedia: Option<bool>,
     pub arxiv: Option<bool>,
+    pub openalex: Option<bool>,
+    pub semantic_scholar: Option<bool>,
+    pub books: Option<bool>,
     pub web: Option<bool>,
+    pub searxng_url: Option<String>,
+    pub use_jina_reader: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -82,16 +112,36 @@ pub struct CliProviderInfo {
     pub available: bool,
     pub version: Option<String>,
     pub models: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_reasoning: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
     pub description: String,
     pub invocation_hint: String,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiPromptImage {
+    pub label: String,
+    pub data_url: String,
+}
+
+impl std::fmt::Debug for AiPromptImage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("AiPromptImage").field("label", &self.label).finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CliPromptRequest {
     pub provider_id: String,
     pub prompt: String,
+    #[serde(default)]
+    pub images: Vec<AiPromptImage>,
     pub system_prompt: Option<String>,
     pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub custom_command: Option<String>,
     pub timeout_secs: Option<u64>,
 }
@@ -125,6 +175,8 @@ pub struct VaultRegistry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportedNote {
+    #[serde(default)]
+    pub math_renderer: Option<String>,
     pub id: String,
     pub title: String,
     pub body: String,

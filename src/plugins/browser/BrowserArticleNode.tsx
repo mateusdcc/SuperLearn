@@ -52,11 +52,13 @@ export interface BrowserNodeData extends Record<string, unknown> {
   isConnectSource?: boolean;
   spawningLinkUrl?: string | null;
   onSpawnLink: (parentCardId: string, url: string, label: string) => void;
-  onExtractQuote: (sourceId: string, quoteText: string, seeLater?: boolean) => void;
+  onExtractQuote: (sourceId: string, quoteText: string, seeLater?: boolean, anchor?: { highlightId?: string; occurrence?: number; stackEntryId?: string }) => void;
   onAddHighlight: (
     sourceId: string,
     text: string,
-    color?: HighlightColor
+    color?: HighlightColor,
+    occurrence?: number,
+    stackEntryId?: string
   ) => void;
   onRemoveHighlight: (sourceId: string, highlightId: string) => void;
   onOpenInspector: (sourceId: string) => void;
@@ -118,6 +120,7 @@ export const BrowserArticleNode = React.memo(function BrowserArticleNode({
     captureSelection,
     handleHighlightSelection,
     handleExtract,
+    copySelection,
   } = useSourceTextSelection(source, data.onAddHighlight, data.onExtractQuote);
 
   const stackEntries = source.stackEntries || [];
@@ -390,13 +393,16 @@ export const BrowserArticleNode = React.memo(function BrowserArticleNode({
             onKeyUp={captureSelection}
             className="nodrag nowheel flex flex-1 cursor-text select-text flex-col justify-between overflow-y-auto px-4 py-3.5"
           >
-            <blockquote className="border-l-2 border-sky-400 pl-3 text-[13px] leading-relaxed text-zinc-800">
-              &ldquo;
+            <blockquote data-passage-stack-entry={activeStackEntry.id} data-passage-source-text className="border-l-2 border-sky-400 pl-3 text-[13px] leading-relaxed text-zinc-800">
+              {source.highlights?.some(h => h.stackEntryId === activeStackEntry.id) ? (
+                <RichMarkdown content={activeStackEntry.sentence} highlights={source.highlights.filter(h => h.stackEntryId === activeStackEntry.id)}
+                  onHighlightClick={hl => { setSelectedSnippet(""); setActiveHighlight(hl); }} />
+              ) : <>&ldquo;
               {renderMatchedTerm(
                 activeStackEntry.sentence,
                 activeStackEntry.query
               )}
-              &rdquo;
+              &rdquo;</>}
             </blockquote>
 
             <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-zinc-100 pt-2 text-[10.5px] text-zinc-500">
@@ -427,9 +433,10 @@ export const BrowserArticleNode = React.memo(function BrowserArticleNode({
               preview={<p className="line-clamp-4 text-zinc-500">{source.excerpt}</p>}
             >
               <RichMarkdown
+                aiMath={Boolean(source.aiDescription)}
                 content={source.markdown}
                 className="prose-xs leading-relaxed"
-                highlights={source.highlights}
+                highlights={source.highlights?.filter(h => !source.sectionView || (h.fullArticle ?? false) === Boolean(source.sectionView.showFull))}
                 onLinkClick={handleMarkdownLinkClick}
                 onHighlightClick={(hl) => {
                   setSelectedSnippet("");
@@ -447,6 +454,7 @@ export const BrowserArticleNode = React.memo(function BrowserArticleNode({
             activeHighlight={activeHighlight}
             onHighlightSelection={handleHighlightSelection}
             onExtract={handleExtract}
+            onCopySelection={copySelection}
             onExtractQuote={data.onExtractQuote}
             onRemoveHighlight={data.onRemoveHighlight}
             onDismissActiveHighlight={() => setActiveHighlight(null)}

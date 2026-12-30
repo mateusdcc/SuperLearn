@@ -1,3 +1,4 @@
+import { consumeAiSourcePrompt } from "@/lib/chatSkills";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
@@ -30,6 +31,7 @@ interface AiCanvasCommandModalProps {
 }
 
 const SUGGESTIONS = [
+  "Add sources on ",
   "Generate a flashcard stack of the key concepts on this canvas",
   "Synthesize the cards on this canvas into a summary note",
   "Create a study checklist goal covering what is on this canvas",
@@ -75,6 +77,8 @@ function AiCanvasCommandModalBody({
 
   useEffect(() => {
     if (open) {
+      const queued = consumeAiSourcePrompt();
+      if (queued) setPrompt(queued);
       setTimeout(() => inputRef.current?.focus(), 20);
     }
   }, [open]);
@@ -124,6 +128,7 @@ function AiCanvasCommandModalBody({
     setResult(null);
     setProgress("Reading opened canvas…");
 
+    const vaultId = useInvestigationStore.getState().activeVault?.id;
     try {
       const { plan } = await runAiCanvasCommand({
         instruction: text,
@@ -135,7 +140,18 @@ function AiCanvasCommandModalBody({
         cliSettings,
         onProgress: setProgress,
       });
+      const current = useInvestigationStore.getState();
+      if (current.activeVault?.id !== vaultId || current.activeCaseId !== activeCase.id ||
+          current.activeArchiveId !== activeArchiveId || !current.aiCanvasCommandOpen) {
+        toast.info("Canvas changed or AI helper closed; results were not appended.");
+        return;
+      }
       const created = applyAiCanvasCommandPlan(plan, getSpawnPos());
+      if (plan.actions.some((action) => action.type === "add_sources")) {
+        const count = created.filter((item) => item.kind === "source").length;
+        plan.summary = count ? `Appended ${count} new reading source${count === 1 ? "" : "s"} to this canvas.`
+          : "All discovered sources are already on this canvas.";
+      }
       setResult({ plan, created });
       if (created.length > 0) {
         const firstCard = created.find((c) => c.kind !== "subgoal");
@@ -160,6 +176,8 @@ function AiCanvasCommandModalBody({
     switch (kind) {
       case "flashcard":
         return <Layers className="h-3.5 w-3.5 shrink-0 text-violet-600" />;
+      case "source":
+        return <FileText className="h-3.5 w-3.5 shrink-0 text-blue-600" />;
       case "note":
         return <FileText className="h-3.5 w-3.5 shrink-0 text-emerald-600" />;
       case "goal":
@@ -231,7 +249,7 @@ function AiCanvasCommandModalBody({
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               disabled={running}
-              placeholder={`Ask AI about "${canvasContextSummary.canvasTitle}" (e.g. Generate a flashcard stack of the different questionnaires)...`}
+              placeholder="Ask AI to add sources, create notes, flashcards or study goals…"
               className="h-9 min-w-0 flex-1 rounded-lg border border-zinc-200 bg-white px-3 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-500 focus:outline-none"
             />
             <Button
@@ -277,8 +295,7 @@ function AiCanvasCommandModalBody({
                 {progress || "Reading opened canvas…"}
               </p>
               <p className="text-[11px] text-zinc-400">
-                Inspecting notes, sources, highlights, PDFs, goals, and folders
-                on &ldquo;{canvasContextSummary.canvasTitle}&rdquo;
+                Working on &ldquo;{canvasContextSummary.canvasTitle}&rdquo;
               </p>
             </div>
           ) : result ? (
@@ -368,7 +385,7 @@ function AiCanvasCommandModalBody({
               <strong className="text-zinc-800">
                 {canvasContextSummary.canvasTitle}
               </strong>{" "}
-              and directly creates flashcard stacks, synthesis notes, checklist
+              and can discover external reading sources, create flashcard stacks, synthesis notes, checklist
               goals, or folder subgoals on the board. Press{" "}
               <kbd className="rounded bg-zinc-100 px-1 font-mono text-[10px] text-zinc-600">
                 ⌘J

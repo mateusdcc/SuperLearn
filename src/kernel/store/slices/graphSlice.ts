@@ -327,6 +327,24 @@ export const createGraphSlice: StoreSliceCreator<GraphSlice> = (
     pushCheckpointInternal(`delete ${ids.length} item(s)`);
     const idSet = new Set(ids);
     updateActiveSession((session) => {
+      // A stack is a container, not just a card. Delete all of its owned
+      // descendants in the same history entry; never follow symlink targets.
+      const archivesById = new Map(session.archives.map((archive) => [archive.id, archive]));
+      const visited = new Set<string>();
+      const collect = (id: string) => {
+        if (visited.has(id)) return;
+        visited.add(id);
+        idSet.add(id);
+        const archive = archivesById.get(id);
+        if (!archive) return;
+        for (const memberId of archive.memberIds) collect(memberId);
+        for (const group of session.groups) {
+          if (group.archiveId === id) idSet.add(group.id);
+        }
+      };
+      for (const id of ids) {
+        if (archivesById.get(id)?.stack) collect(id);
+      }
       const nextLayouts = { ...session.cardLayouts };
       // Detach members of deleted groups first
       for (const grp of session.groups) {
@@ -342,7 +360,7 @@ export const createGraphSlice: StoreSliceCreator<GraphSlice> = (
           }
         }
       }
-      for (const id of ids) {
+      for (const id of idSet) {
         delete nextLayouts[id];
       }
       return {
@@ -351,6 +369,8 @@ export const createGraphSlice: StoreSliceCreator<GraphSlice> = (
         sources: session.sources.filter((s) => !idSet.has(s.id)),
         notes: session.notes.filter((n) => !idSet.has(n.id)),
         goals: (session.goals || []).filter((g) => !idSet.has(g.id)),
+        graphs: (session.graphs || []).filter((g) => !idSet.has(g.id)),
+        functions: (session.functions || []).filter((fn) => !idSet.has(fn.id)),
         flashcards: (session.flashcards || []).filter(
           (f) => !idSet.has(f.id)
         ),
@@ -365,17 +385,32 @@ export const createGraphSlice: StoreSliceCreator<GraphSlice> = (
         ),
         archives: (session.archives || [])
           .filter((a) => !idSet.has(a.id))
-          .map((a) => ({
-            ...a,
-            memberIds: a.memberIds.filter((mid) => !idSet.has(mid)),
-          })),
+          .map((a) => {
+            const memberIds = a.memberIds.filter((mid) => !idSet.has(mid));
+            return {
+              ...a,
+              memberIds,
+              stack: a.stack && {
+                ...a.stack,
+                activeMemberId: a.stack.activeMemberId && idSet.has(a.stack.activeMemberId)
+                  ? memberIds[0] : a.stack.activeMemberId,
+                originalId: a.stack.originalId && idSet.has(a.stack.originalId)
+                  ? undefined : a.stack.originalId,
+              },
+            };
+          }),
         cardLayouts: nextLayouts,
         edges: session.edges.filter(
           (e) => !idSet.has(e.source) && !idSet.has(e.target)
         ),
       };
     });
-    set({ selectedCanvasIds: [] });
+    set((state) => ({
+      selectedCanvasIds: [],
+      selectedItem: state.selectedItem && idSet.has(state.selectedItem.id) ? null : state.selectedItem,
+      connectFromCardId: state.connectFromCardId && idSet.has(state.connectFromCardId) ? null : state.connectFromCardId,
+      activeArchiveId: state.activeArchiveId && idSet.has(state.activeArchiveId) ? null : state.activeArchiveId,
+    }));
   },
 
   moveCanvasItems: (moves, dropGroup) => {

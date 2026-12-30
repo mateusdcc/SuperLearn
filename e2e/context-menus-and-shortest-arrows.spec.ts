@@ -63,12 +63,14 @@ test.describe("Complete Right-Click Context Menus & Shortest-Side Arrows — E2E
     await pane.click({ button: "right", position: { x: 1140, y: 600 } });
     const menu = page.getByRole("menu", { name: "Canvas context menu" });
     await expect(menu).toBeVisible();
-    await expect(
-      menu.getByRole("menuitem", { name: /Append Wikipedia \/ Web page/i })
-    ).toBeVisible();
+    await menu.getByRole("menuitem", { name: "Nodes", exact: true }).click();
+    const nodesMenu = page.getByRole("menu", { name: "Nodes submenu", exact: true });
+    await nodesMenu.getByRole("menuitem", { name: "Sources", exact: true }).click();
+    await expect(page.getByRole("menu", { name: "Sources submenu" }).getByRole("menuitem", { name: /Append Wikipedia \/ Web page/i })).toBeVisible();
 
     // Create a note at cursor
-    await menu.getByRole("menuitem", { name: /New note here/i }).click();
+    await nodesMenu.getByRole("menuitem", { name: "Notes & learning", exact: true }).click();
+    await page.getByRole("menu", { name: "Notes & learning submenu" }).getByRole("menuitem", { name: /New note here/i }).click();
     await expect(page.locator(".react-flow__node-noteCard")).toHaveCount(
       initialNotes + 1
     );
@@ -76,7 +78,9 @@ test.describe("Complete Right-Click Context Menus & Shortest-Side Arrows — E2E
     // Right-click a fresh empty pane coordinate -> create Goal / TODO
     await pane.click({ button: "right", position: { x: 980, y: 610 } });
     await expect(menu).toBeVisible();
-    await menu.getByRole("menuitem", { name: /New goal \/ TODO here/i }).click();
+    await menu.getByRole("menuitem", { name: "Nodes", exact: true }).click();
+    await nodesMenu.getByRole("menuitem", { name: "Notes & learning", exact: true }).click();
+    await page.getByRole("menu", { name: "Notes & learning submenu" }).getByRole("menuitem", { name: /New goal \/ TODO here/i }).click();
     await expect(page.locator(".react-flow__node-goalCard")).toHaveCount(
       initialGoals + 1
     );
@@ -84,7 +88,9 @@ test.describe("Complete Right-Click Context Menus & Shortest-Side Arrows — E2E
     // Right-click another empty pane coordinate (open top margin) -> create Section Group
     await pane.click({ button: "right", position: { x: 360, y: 18 } });
     await expect(menu).toBeVisible();
-    await menu
+    await menu.getByRole("menuitem", { name: "Nodes", exact: true }).click();
+    await nodesMenu.getByRole("menuitem", { name: "Organization", exact: true }).click();
+    await page.getByRole("menu", { name: "Organization submenu" })
       .getByRole("menuitem", { name: /New section group here/i })
       .click();
     await expect(page.locator(".react-flow__node-sectionGroup")).toHaveCount(

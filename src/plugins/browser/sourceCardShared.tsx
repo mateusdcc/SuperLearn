@@ -1,3 +1,7 @@
+import { readSourceSelection } from "@/plugins/passages/sourceSelection";
+import { copyPassageWithToast, setActivePassage } from "@/plugins/passages/clipboard";
+import { openPassageLibrary } from "@/plugins/passages/libraryState";
+import { useInvestigationStore } from "@/store/useInvestigationStore";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useInView } from "framer-motion";
 import { Handle, NodeResizer, Position } from "@xyflow/react";
@@ -149,12 +153,18 @@ export function useSourceSideNote(
 
 export function useSourceTextSelection(
   source: EvidenceSource,
-  onAddHighlight: (sourceId: string, text: string, color?: HighlightColor) => void,
-  onExtractQuote: (sourceId: string, quoteText: string, seeLater?: boolean) => void
+  onAddHighlight: (sourceId: string, text: string, color?: HighlightColor, occurrence?: number, stackEntryId?: string) => void,
+  onExtractQuote: (sourceId: string, quoteText: string, seeLater?: boolean, anchor?: { highlightId?: string; occurrence?: number; stackEntryId?: string }) => void
 ) {
   const [selectedSnippet, setSelectedSnippet] = useState("");
   const [activeHighlight, setActiveHighlight] = useState<SourceHighlight | null>(null);
   const pendingSelectionRef = useRef("");
+  const occurrenceRef = useRef<number | undefined>();
+  const stackEntryRef = useRef<string | undefined>();
+  const sourceRef = (highlight: SourceHighlight) => ({
+    kind: "source" as const, type: "highlight" as const, cardId: source.id, anchorId: highlight.id, quote: highlight.text,
+    resultId: source.chat?.results?.[source.chat.activeResultIndex ?? source.chat.results.length - 1]?.id,
+  });
 
   const clearSelection = useCallback(() => {
     setSelectedSnippet("");
@@ -171,11 +181,13 @@ export function useSourceTextSelection(
       ) {
         return;
       }
-      const sel = window.getSelection()?.toString().trim() || "";
-      if (sel.length >= 3) {
-        const clamped = sel.slice(0, 500);
+      const selection = readSourceSelection();
+      if (selection.text.length >= 3) {
+        const clamped = selection.text;
         setSelectedSnippet(clamped);
         pendingSelectionRef.current = clamped;
+        occurrenceRef.current = selection.occurrence;
+        stackEntryRef.current = selection.stackEntryId;
         setActiveHighlight(null);
       } else {
         setSelectedSnippet("");
@@ -199,7 +211,7 @@ export function useSourceTextSelection(
       })();
       const text =
         liveSel.length >= 3
-          ? liveSel.slice(0, 500)
+          ? liveSel.slice(0, 600)
           : pendingSelectionRef.current || selectedSnippet;
       if (text.length < 3) return;
       setSelectedSnippet("");
@@ -209,7 +221,7 @@ export function useSourceTextSelection(
       } catch {
         // ignore
       }
-      onAddHighlight(source.id, text, color);
+      onAddHighlight(source.id, text, color, occurrenceRef.current, stackEntryRef.current);
     },
     [onAddHighlight, selectedSnippet, source.id]
   );
@@ -227,7 +239,7 @@ export function useSourceTextSelection(
       })();
       const text =
         liveSel.length >= 4
-          ? liveSel.slice(0, 500)
+          ? liveSel.slice(0, 600)
           : pendingSelectionRef.current || selectedSnippet || source.excerpt || source.title;
       setSelectedSnippet("");
       pendingSelectionRef.current = "";
@@ -236,15 +248,36 @@ export function useSourceTextSelection(
       } catch {
         // ignore
       }
-      onExtractQuote(source.id, text, seeLater);
+      onExtractQuote(source.id, text, seeLater, { occurrence: occurrenceRef.current, stackEntryId: stackEntryRef.current });
     },
     [onExtractQuote, selectedSnippet, source.excerpt, source.id, source.title]
   );
 
+  const readSelection = () => {
+    const live = readSourceSelection();
+    return live.text ? live : { text: pendingSelectionRef.current, occurrence: occurrenceRef.current, stackEntryId: stackEntryRef.current };
+  };
+
+  const activateHighlight = (highlight: SourceHighlight | null) => {
+    setActiveHighlight(highlight);
+    if (highlight) setActivePassage(sourceRef(highlight));
+  };
+
+  const copySelection = (embed = false) => {
+    const text = pendingSelectionRef.current || selectedSnippet;
+    if (!text) return;
+    const highlight = useInvestigationStore.getState().addSourceHighlight(source.id, text, "yellow", occurrenceRef.current, stackEntryRef.current);
+    if (highlight) copyPassageWithToast(sourceRef(highlight), embed);
+    clearSelection();
+    window.getSelection()?.removeAllRanges();
+  };
+
   return {
     selectedSnippet,
     activeHighlight,
-    setActiveHighlight,
+    setActiveHighlight: activateHighlight,
+    copySelection,
+    readSelection,
     setSelectedSnippet,
     clearSelection,
     captureSelection,
@@ -262,6 +295,7 @@ export function SourceHighlightBars({
   onExtractQuote,
   onRemoveHighlight,
   onDismissActiveHighlight,
+  onCopySelection,
   testIdPrefix = "highlight-bar",
 }: {
   source: EvidenceSource;
@@ -269,9 +303,10 @@ export function SourceHighlightBars({
   activeHighlight: SourceHighlight | null;
   onHighlightSelection: (e: React.MouseEvent, color?: HighlightColor) => void;
   onExtract: (e: React.MouseEvent, seeLater?: boolean) => void;
-  onExtractQuote: (sourceId: string, quoteText: string, seeLater?: boolean) => void;
+  onExtractQuote: (sourceId: string, quoteText: string, seeLater?: boolean, anchor?: { highlightId?: string; occurrence?: number; stackEntryId?: string }) => void;
   onRemoveHighlight: (sourceId: string, highlightId: string) => void;
   onDismissActiveHighlight: () => void;
+  onCopySelection?: (embed?: boolean) => void;
   testIdPrefix?: string;
 }) {
   if (selectedSnippet) {
@@ -313,6 +348,7 @@ export function SourceHighlightBars({
           </button>
         </div>
         <div className="flex shrink-0 items-center gap-1">
+          {onCopySelection && <button type="button" title="Copy passage link" onMouseDown={e => e.preventDefault()} onClick={() => onCopySelection()} className="rounded border border-zinc-300 px-1.5 py-0.5 text-[10px]">Link</button>}
           <button
             type="button"
             onMouseDown={(e) => {
@@ -338,18 +374,23 @@ export function SourceHighlightBars({
   }
 
   if (activeHighlight) {
+    const ref = { kind: "source" as const, type: "highlight" as const, cardId: source.id, anchorId: activeHighlight.id, quote: activeHighlight.text,
+      resultId: source.chat?.results?.[source.chat.activeResultIndex ?? source.chat.results.length - 1]?.id };
     return (
       <div className="nodrag flex shrink-0 items-center justify-between gap-2 border-t border-zinc-200 bg-zinc-50 px-2.5 py-1.5">
         <span className="truncate text-[10.5px] text-zinc-600">
           &ldquo;{activeHighlight.text}&rdquo;
         </span>
         <div className="flex shrink-0 items-center gap-1">
+          <button type="button" title="Copy passage link" onClick={e => { e.stopPropagation(); copyPassageWithToast(ref); }} className="rounded border px-1.5 py-0.5 text-[10px]">Link</button>
+          <button type="button" title="Copy passage embed" onClick={e => { e.stopPropagation(); copyPassageWithToast(ref, true); }} className="rounded border px-1.5 py-0.5 text-[10px]">Embed</button>
+          <button type="button" title="Passage backlinks" onClick={e => { e.stopPropagation(); openPassageLibrary("backlinks", ref.cardId, ref.anchorId); }} className="rounded border px-1.5 py-0.5 text-[10px]">Refs</button>
           <button
             type="button"
             onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
-              onExtractQuote(source.id, activeHighlight.text);
+              onExtractQuote(source.id, activeHighlight.text, false, { highlightId: activeHighlight.id, stackEntryId: activeHighlight.stackEntryId });
               onDismissActiveHighlight();
             }}
             className="rounded bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-zinc-800"

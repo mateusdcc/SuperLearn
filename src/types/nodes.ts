@@ -1,3 +1,4 @@
+import type { MathRenderer } from "./noteMath";
 import type { CanvasCardLayout, CanvasGroup, CardColor, EvidenceEdge } from "./graph";
 import type { SentenceSourceKind } from "./settings";
 
@@ -51,6 +52,10 @@ export type HighlightColor = "yellow" | "green" | "blue" | "rose";
 
 export interface SourceHighlight {
   id: string;
+  /** Zero-based occurrence of the normalized quote in its rendered source. */
+  occurrence?: number;
+  stackEntryId?: string;
+  fullArticle?: boolean;
   text: string;
   color: HighlightColor;
   createdAt: string;
@@ -118,6 +123,7 @@ export interface SubgoalAggregatorConfig {
 }
 
 export interface FieldNote {
+  mathRenderer?: MathRenderer;
   id: string;
   title: string;
   html: string;
@@ -204,7 +210,9 @@ export type SymlinkTargetKind =
   | "flashcard"
   | "image"
   | "pdf"
-  | "archive";
+  | "archive"
+  | "graph"
+  | "group";
 
 export interface SymlinkNodeModel {
   id: string;
@@ -212,6 +220,8 @@ export interface SymlinkNodeModel {
   targetId: string;
   targetKind: SymlinkTargetKind;
   alias?: string;
+  /** Compact live reference placed from the bookmark shelf. */
+  bookmark?: boolean;
   createdAt: string;
 }
 
@@ -219,6 +229,42 @@ export interface GoalChecklistItem {
   id: string;
   text: string;
   completed: boolean;
+}
+
+export type GraphChartType = "bar" | "horizontal" | "line" | "area" | "donut" | "scatter" | "list";
+
+export interface GraphDataRow {
+  id: string;
+  label: string;
+  value: string;
+}
+
+export type SplitRule = "chapters" | "subchapters" | "both" | "allHeadings" | "pages" | "currentPage" | "custom" | "paragraphs";
+export interface FunctionNodeModel {
+  id: string;
+  kind: "split" | "select";
+  selectedPartKey?: string;
+  rule: SplitRule;
+  chunkSize: string;
+  customRanges?: string;
+}
+
+export interface GraphNodeModel {
+  id: string;
+  title: string;
+  chartType: GraphChartType;
+  rows: GraphDataRow[];
+  dataPanelHidden?: boolean;
+  presentation?: {
+    xAxisLabel?: string;
+    yAxisLabel?: string;
+    seriesLabel?: string;
+    valueUnit?: string;
+    showValueLabels?: boolean;
+    showLegend?: boolean;
+    showGrid?: boolean;
+    color?: string;
+  };
 }
 
 export interface GoalNodeModel {

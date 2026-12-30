@@ -7,6 +7,8 @@ import type {
   FlashcardDeckNodeModel,
   FolderMetadata,
   GoalNodeModel,
+  GraphNodeModel,
+  FunctionNodeModel,
   PdfNodeModel,
   ResearchSubgoal,
   SymlinkNodeModel,
@@ -31,6 +33,7 @@ export interface CaseDefinition {
   starterSources: EvidenceSource[];
   starterNotes: FieldNote[];
   starterGoals?: GoalNodeModel[];
+  starterGraphs?: GraphNodeModel[];
   starterFlashcards?: FlashcardDeckNodeModel[];
   starterImages?: CanvasImageModel[];
   starterPdfs?: PdfNodeModel[];
@@ -48,10 +51,14 @@ export interface CaseSessionState {
   sources: EvidenceSource[];
   notes: FieldNote[];
   goals: GoalNodeModel[];
+  graphs: GraphNodeModel[];
   flashcards: FlashcardDeckNodeModel[];
   images: CanvasImageModel[];
   pdfs: PdfNodeModel[];
   symlinks: SymlinkNodeModel[];
+  /** IDs of original nodes saved to the vault-wide bookmark shelf. */
+  bookmarks?: string[];
+  functions?: FunctionNodeModel[];
   archives: ArchiveNodeModel[];
   edges: EvidenceEdge[];
   groups: CanvasGroup[];

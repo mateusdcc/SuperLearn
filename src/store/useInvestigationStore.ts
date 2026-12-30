@@ -1,3 +1,4 @@
+import { resolveNoteMathSettings } from "@/types/noteMath";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { getChatSettings } from "@/lib/chatSettings";
@@ -32,8 +33,10 @@ import { createFolderMetadataSlice } from "@/kernel/store/slices/folderMetadataS
 import { createGraphSlice } from "@/kernel/store/slices/graphSlice";
 import { createSourcesSlice } from "@/plugins/browser/sourcesSlice";
 import { createNotesSlice } from "@/plugins/notes/notesSlice";
+import { createFunctionsSlice } from "@/plugins/functions/functionsSlice";
 import { createMediaSlice } from "@/plugins/media/mediaSlice";
 import { createPdfSlice } from "@/plugins/pdf/pdfSlice";
+import { createGraphNodesSlice } from "@/plugins/charts/graphNodesSlice";
 import { createGoalsSlice } from "@/plugins/goals/goalsSlice";
 import { createFlashcardsSlice } from "@/plugins/flashcards/flashcardsSlice";
 import { createArchivesSlice } from "@/plugins/archives/archivesSlice";
@@ -130,8 +133,10 @@ export const useInvestigationStore = create<InvestigationStore>()(
         ...createSourcesSlice(set, get, helpers),
         ...createNotesSlice(set, get, helpers),
         ...createMediaSlice(set, get, helpers),
+        ...createFunctionsSlice(set, get, helpers),
         ...createPdfSlice(set, get, helpers),
         ...createGoalsSlice(set, get, helpers),
+        ...createGraphNodesSlice(set, get, helpers),
         ...createFlashcardsSlice(set, get, helpers),
         ...createArchivesSlice(set, get, helpers),
         ...createAiOrganizeSlice(set, get, helpers),
@@ -183,6 +188,7 @@ export const useInvestigationStore = create<InvestigationStore>()(
         const mergedSettings: AppSettings = {
           ...DEFAULT_APP_SETTINGS,
           ...(persisted?.appSettings || {}),
+          noteMath: resolveNoteMathSettings(persisted?.appSettings?.noteMath),
           wikipediaLanguages:
             Array.isArray(persisted?.appSettings?.wikipediaLanguages) &&
             persisted.appSettings.wikipediaLanguages.length > 0

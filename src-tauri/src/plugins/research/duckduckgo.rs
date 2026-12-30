@@ -89,6 +89,13 @@ async fn search_duckduckgo(client: &Client, query: &str, max_results: usize) -> 
             source_kind: "web".to_string(),
             authors: None,
             published: None,
+            pdf_url: None,
+            citation_count: None,
+            doi: None,
+            venue: None,
+            open_access: false,
+            tldr: None,
+            openalex_id: None,
         });
     }
 

@@ -1,3 +1,4 @@
+import { buildNoteMathSettings } from "./noteMathSettings";
 import React from "react";
 import {
   Check,
@@ -90,6 +91,7 @@ export function buildEditorSettings(ctx: SettingsBuilderContext): SettingSearchE
     resetActiveCase,
   } = ctx;
   return [
+    ...buildNoteMathSettings(ctx),
       // ===================== 3. EDITOR & NOTES =====================
       {
         id: "editor-font-family",

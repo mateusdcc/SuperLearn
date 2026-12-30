@@ -1,6 +1,11 @@
-import { getPdfBounds, readSourceView } from "@/lib/sourceViews";
+import { passageLink } from "@/plugins/passages/passageModel";
+import { ensurePassageAnchors } from "@/lib/passageAnchors";
+import { resolveSymlinkTarget } from "@/lib/bookmarks";
+import { getPdfBounds } from "@/lib/sourceViews";
 import { openPdfDocument } from "@/lib/pdfAssets";
 import { readNoteTasks } from "@/lib/noteSubgoals";
+import { ChatImageReadError, loadChatImage } from "@/lib/chatImages";
+import type { AiPromptImage } from "@/types/ai";
 import type { CaseSessionState, ChatResultEntry, ChatSettings, EvidenceSource, PdfNodeModel, SymlinkTargetKind } from "@/types/investigation";
 
 export function getChatResults(source: EvidenceSource): ChatResultEntry[] {
@@ -36,8 +41,9 @@ export function getActiveChatResultIndex(source: EvidenceSource): number {
 interface ChatReference {
   id: string;
   title: string;
-  kind: SymlinkTargetKind | "symlink";
+  kind: SymlinkTargetKind | "symlink" | "graph";
   sourceKind?: string;
+  targetKey?: string;
 }
 
 const childMarker = /(?:^|\s)@child:\s*(?:"([^"\n]+)"|([^\n]*?)(?=\s+@child:|\s+@"|\r?$))/gim;
@@ -45,16 +51,20 @@ const referenceMarker = /(?:^|[^\w@])@(?:"([^"\n]+)"|\[([^\]\n]+)\]|([\p{Letter}
 const slug = (value: string) => value.normalize("NFKD").replace(/\p{Mark}/gu, "").toLowerCase()
   .replace(/[^\p{Letter}\p{Number}]+/gu, "-").replace(/^-|-$/g, "");
 
-export function getChatReferences(session: CaseSessionState): ChatReference[] {
+export function getChatReferences(session: CaseSessionState, sessions: Record<string, CaseSessionState> = { [session.caseId]: session }): ChatReference[] {
   return [
     ...session.sources.map((source) => ({ id: source.id, title: source.title, kind: "source" as const, sourceKind: source.sourceKind })),
     ...session.notes.map(({ id, title }) => ({ id, title, kind: "note" as const })),
     ...session.pdfs.map(({ id, title }) => ({ id, title, kind: "pdf" as const })),
+    ...(session.graphs || []).map(({ id, title }) => ({ id, title, kind: "graph" as const })),
     ...session.goals.map(({ id, title }) => ({ id, title, kind: "goal" as const })),
     ...session.images.map(({ id, title }) => ({ id, title, kind: "image" as const })),
     ...session.flashcards.map(({ id, title }) => ({ id, title, kind: "flashcard" as const })),
     ...session.archives.map(({ id, title }) => ({ id, title, kind: "archive" as const })),
-    ...session.symlinks.map(({ id, alias, targetId }) => ({ id, title: alias || targetId, kind: "symlink" as const })),
+    ...session.symlinks.map((link) => {
+      const target = resolveSymlinkTarget(link, sessions);
+      return { id: link.id, title: link.bookmark ? `${target?.title || "Missing original"} (bookmark)` : link.alias || link.targetId, kind: "symlink" as const, targetKey: link.bookmark && target ? `${target.caseId}:${target.id}` : undefined };
+    }),
   ];
 }
 
@@ -74,7 +84,7 @@ export function readChatModifiers(prompt: string, references: ChatReference[]) {
     const key = slug(raw);
     const matches = references.filter(({ id, title, sourceKind }) =>
       slug(id) === key || slug(title) === key || (sourceKind && slug(`${sourceKind}-${title}`) === key));
-    if (matches.length === 1) mentioned.add(matches[0].id);
+    if (matches.length === 1 || (matches[0]?.targetKey && matches.every((item) => item.targetKey === matches[0].targetKey))) mentioned.add(matches[0].id);
     else unresolved.add(raw);
   }
   return { titles, promptText, mentioned: [...mentioned], unresolved: [...unresolved] };
@@ -86,7 +96,9 @@ export function collectChatContextIds(session: CaseSessionState, chatId: string,
   const linked = (id: string, bothDirections: boolean) => session.edges.flatMap((edge) => {
     if (edge.target === id) return [edge.sourceHandle?.startsWith("stack-") ? edge.sourceHandle.slice(6) : edge.source];
     if (bothDirections && edge.source === id && !session.sources.some((source) =>
-      source.id === edge.target && source.aiDescription?.parentChatId === id)) return [edge.target];
+      source.id === edge.target && source.aiDescription?.parentChatId === id)) {
+      return [edge.targetHandle?.startsWith("stack-") ? edge.targetHandle.slice(6) : edge.target];
+    }
     return [];
   });
 
@@ -106,7 +118,11 @@ export function collectChatContextIds(session: CaseSessionState, chatId: string,
       inherited.forEach(visit);
     }
   }
-  [...linked(chatId, true), ...mentioned].forEach(visit);
+  const chat = session.sources.find((item) => item.id === chatId);
+  const stack = session.archives.find((item) => item.stack && item.memberIds.includes(chatId));
+  const researchInputs = chat?.chat?.contextIds.filter((id) =>
+    stack?.memberIds.includes(id) && session.sources.some((source) => source.id === id && source.url)) ?? [];
+  [...linked(chatId, true), ...(stack ? linked(stack.id, false) : []), ...researchInputs, ...mentioned].forEach(visit);
   return [...ids];
 }
 
@@ -114,7 +130,8 @@ async function readPdf(pdf: PdfNodeModel, pageLimit: number, budget: number) {
   if (!pdf.src) return "";
   const { doc, destroy } = await openPdfDocument(pdf.src);
   try {
-    const bounds = getPdfBounds(pdf, doc.numPages);
+    // The reader can temporarily show the full file, but the card still represents its range.
+    const bounds = getPdfBounds({ ...pdf, showFullDocument: false }, doc.numPages);
     const count = bounds.end - bounds.start + 1;
     const take = Math.min(count, pageLimit);
     const indexes = Array.from({ length: take }, (_, index) =>
@@ -125,7 +142,8 @@ async function readPdf(pdf: PdfNodeModel, pageLimit: number, budget: number) {
       const proxy = await doc.getPage(page);
       const content = await proxy.getTextContent();
       const text = content.items.map((item) => "str" in item ? item.str : "").join(" ").trim();
-      if (text) sections.push(`Page ${page}: ${text.slice(0, perPage)}`);
+      if (text) sections.push(`Page ${page}: ${text.slice(0, perPage)}
+Citation: ${passageLink({ kind: "pdf", cardId: pdf.id, type: "page", anchorId: `page-${page}`, page })}`);
     }
     if (take < count) sections.push(`Sampled ${take} of ${count} pages across the available range.`);
     return sections.join("\n\n");
@@ -143,50 +161,125 @@ export async function buildChatContext(
   const perSource = Math.max(100, Math.floor(config.contextCharacters / Math.max(1, ids.length)) - 160);
   const chunks: string[] = [];
   const usedIds: string[] = [];
-  async function read(scope: CaseSessionState, id: string, followLink: boolean): Promise<string> {
+  const images = new Map<string, AiPromptImage>();
+
+  async function attachImage(src: string, title: string): Promise<string> {
+    let attachment = images.get(src);
+    if (!attachment) {
+      try {
+        attachment = await loadChatImage(src, "Image " + (images.size + 1) + ": " + title);
+      } catch {
+        throw new ChatImageReadError("Could not attach image from " + title + ". Check that the image is accessible and retry.");
+      }
+      images.set(src, attachment);
+    }
+    return "[Attached " + attachment.label + "]";
+  }
+
+  async function attachNoteImages(root: Document, title: string): Promise<string> {
+    const markers: string[] = [];
+    for (const image of root.querySelectorAll("img[src]")) {
+      const src = image.getAttribute("src")?.trim();
+      if (!src) continue;
+      const alt = image.getAttribute("alt")?.trim();
+      markers.push(await attachImage(src, alt ? title + " — " + alt : title));
+    }
+    return markers.join("\n");
+  }
+
+  async function read(scope: CaseSessionState, id: string, visited: Set<string>): Promise<string> {
+    const key = `${scope.caseId}:${id}`;
+    if (visited.has(key)) return "";
+    visited.add(key);
     const src = scope.sources.find((item) => item.id === id);
     if (src) {
-      const view = readSourceView(src, scope.sources.find((item) => item.id === src.sectionView?.originalId));
-      const content = view.stackEntries?.length
-        ? view.stackEntries.map((entry) => `${entry.title} (${entry.url})\n${entry.sentence}`).join("\n")
-        : view.markdown;
-      return [view.url, content, view.userNote].filter(Boolean).join("\n\n");
+      // A section's stored markdown is its content even when the reader shows the original article.
+      const content = src.stackEntries?.length
+        ? src.stackEntries.map((entry) => `${entry.title} (${entry.url})\n${entry.sentence}`).join("\n")
+        : src.markdown;
+      const highlights = (src.highlights || []).filter(h => !src.sectionView || !h.fullArticle || content.includes(h.text)).map(h => `${h.text}
+Citation: ${passageLink({ kind: "source", cardId: src.id, type: "highlight", anchorId: h.id,
+        resultId: getChatResults(src)[getActiveChatResultIndex(src)]?.id })}`);
+      const original = src.sectionView && scope.sources.find(item => item.id === src.sectionView?.originalId);
+      const note = original?.userNote === src.userNote ? undefined : src.userNote;
+      return [src.url, highlights.join("\n"), content, note].filter(Boolean).join("\n\n");
     }
     const note = scope.notes.find((item) => item.id === id);
     if (note) {
       const tasks = readNoteTasks(note.html);
-      return tasks.length ? `${note.plainText}\nChecklist: ${tasks.map((task) => task.title).join(", ")}` : note.plainText;
+      const root = new DOMParser().parseFromString(ensurePassageAnchors(note.html), "text/html");
+      const blocks = Array.from(root.querySelectorAll("[data-passage-block]")).map(block =>
+        `${block.textContent || ""}
+Citation: ${passageLink({ kind: "note", cardId: note.id, type: "block", anchorId: block.getAttribute("data-passage-block")! })}`);
+      const content = blocks.length ? blocks.join("\n") : note.plainText;
+      const attachments = await attachNoteImages(root, note.title);
+      return [content, tasks.length ? "Checklist: " + tasks.map((task) => task.title).join(", ") : "", attachments].filter(Boolean).join("\n");
     }
     const pdf = scope.pdfs.find((item) => item.id === id);
     if (pdf) return readPdf(pdf, config.pdfPages, perSource);
     const image = scope.images.find((item) => item.id === id);
-    if (image) return `Image caption: ${image.caption || image.title}`;
+    if (image) return "Image caption: " + (image.caption || image.title) + "\n" + await attachImage(image.src, image.title);
+    const graph = (scope.graphs || []).find((item) => item.id === id);
+    if (graph) return JSON.stringify({ chartType: graph.chartType, xAxisLabel: graph.presentation?.xAxisLabel,
+      yAxisLabel: graph.presentation?.yAxisLabel, seriesLabel: graph.presentation?.seriesLabel, valueUnit: graph.presentation?.valueUnit,
+      rows: graph.rows.filter((row) => row.label.trim() || row.value.trim()).map(({ label, value }) => ({ label, value })) });
     const goal = scope.goals.find((item) => item.id === id);
     if (goal) return goal.items.map((item) => `[${item.completed ? "x" : " "}] ${item.text}`).join("\n");
     const deck = scope.flashcards.find((item) => item.id === id);
     if (deck) return deck.cards.map((card) => `${card.front}\n${card.back}`).join("\n\n");
     const archive = scope.archives.find((item) => item.id === id);
-    if (archive) return [archive.plainText, archive.metadata?.description].filter(Boolean).join("\n");
+    const group = scope.groups.find((item) => item.id === id);
+    if (archive || group) {
+      const summary = archive && [
+        archive.plainText,
+        archive.metadata?.description,
+        await attachNoteImages(new DOMParser().parseFromString(archive.html, "text/html"), archive.title),
+      ].filter(Boolean).join("\n");
+      if (archive && !archive.stack) return summary || "";
+      const memberIds = archive ? archive.memberIds : Object.entries(scope.cardLayouts)
+        .filter(([, layout]) => layout.groupId === id).map(([memberId]) => memberId);
+      const parts = [summary || `${archive?.stack ? "Stack" : archive ? "Archive" : "Section"}: ${archive?.title || group?.title}`];
+      const memberBudget = Math.max(100, Math.floor(perSource / Math.max(1, memberIds.length)));
+      let length = parts[0].length;
+      for (const memberId of memberIds) {
+        if (length >= perSource) break;
+        const content = await read(scope, memberId, visited);
+        if (content) {
+          const chunk = content.slice(0, Math.min(memberBudget, perSource - length));
+          parts.push(chunk);
+          length += chunk.length + 1;
+        }
+      }
+      return parts.join("\n");
+    }
     const link = scope.symlinks.find((item) => item.id === id);
-    return followLink && link && sessions[link.targetCaseId]
-      ? read(sessions[link.targetCaseId], link.targetId, false) : "";
+    const target = link && resolveSymlinkTarget(link, { ...sessions, [scope.caseId]: scope });
+    const targetScope = target && (target.caseId === scope.caseId ? scope : sessions[target.caseId]);
+    return target && targetScope ? read(targetScope, target.id, visited) : "";
   }
 
-  const references = new Map(getChatReferences(session).map((item) => [item.id, item]));
+  const references = new Map(getChatReferences(session, sessions).map((item) => [item.id, item]));
   const failures: string[] = [];
+  const included = new Set<string>();
   for (const id of ids) {
     const reference = references.get(id);
     if (!reference) continue;
     try {
-      const content = await read(session, id, true);
+      const link = session.symlinks.find((item) => item.id === id);
+      const target = link && resolveSymlinkTarget(link, { ...sessions, [session.caseId]: session });
+      const key = target ? `${target.caseId}:${target.id}` : `${session.caseId}:${id}`;
+      if (included.has(key)) continue;
+      const content = await read(session, id, new Set());
       if (!content.trim()) { failures.push(reference.title); continue; }
-      chunks.push(JSON.stringify({ card: reference.title, kind: reference.kind, text: content.slice(0, perSource) }));
+      included.add(key);
+      chunks.push(JSON.stringify({ card: target?.title || reference.title, kind: target?.kind || reference.kind, text: content.slice(0, perSource) }));
       usedIds.push(id);
-    } catch {
+    } catch (error) {
+      if (error instanceof ChatImageReadError) throw error;
       failures.push(reference.title);
     }
   }
-  return { context: chunks.join("\n"), usedIds, failures };
+  return { context: chunks.join("\n"), usedIds, failures, images: [...images.values()] };
 }
 
 const sectionMarker = /<!--\s*superlearn:child\s+(\d+)\s*-->/g;

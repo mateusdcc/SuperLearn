@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { expect, test, type Page } from "@playwright/test";
 import type { useInvestigationStore } from "../src/store/useInvestigationStore";
+import type { AiPromptImage } from "../src/types/ai";
 
 type Store = typeof useInvestigationStore;
 const storePath = "/src/store/useInvestigationStore.ts";
@@ -39,7 +40,7 @@ function paperPdf() {
 }
 
 test("streams connected PDF and mentioned context, then produces only explicitly requested children", async ({ page }) => {
-  const calls: { model: string; messages: { role: string; content: string }[] }[] = [];
+  const calls: { model: string; reasoning_effort?: string; messages: { role: string; content: string }[] }[] = [];
   let finishFirst: () => void = () => undefined;
   const waitForFirst = new Promise<void>((resolve) => { finishFirst = resolve; });
   const server = createServer(async (req, res) => {
@@ -47,6 +48,14 @@ test("streams connected PDF and mentioned context, then produces only explicitly
     res.setHeader("Access-Control-Allow-Headers", "Content-Type");
     res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
     if (req.method === "OPTIONS") { res.end(); return; }
+    if (req.method === "GET" && req.url === "/v1/models") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: [
+        ...Array.from({ length: 50 }, (_, index) => ({ id: `provider-model-${index + 1}` })),
+        { id: "research-test" },
+      ] }));
+      return;
+    }
     const bytes = [];
     for await (const part of req) bytes.push(part);
     calls.push(JSON.parse(Buffer.concat(bytes).toString()));
@@ -55,10 +64,14 @@ test("streams connected PDF and mentioned context, then produces only explicitly
     if (calls.length === 1) {
       chunk("## Interim findings\n");
       await waitForFirst;
-      chunk("\nThe study improved sleep.");
+      chunk("\nThe study improved sleep.\n\n");
+      chunk(String.raw`For every \(n = 18\), the estimate was \[x = \frac{1}{2}\].`);
+      chunk("\n\n`\\(keep this as code\\)`");
     } else {
       chunk("## Next steps\nTwo descriptions follow.\n");
       chunk("<!-- superlearn:child 1 -->\n**Biology answer.**\n");
+      chunk(String.raw`The result is \(x^2\).`);
+      chunk("\n");
       chunk("<!-- superlearn:child 2 -->\n**Design answer.**");
       chunk("<!-- superlearn:child 3 -->\nUnexpected extra output");
     }
@@ -77,8 +90,11 @@ test("streams connected PDF and mentioned context, then produces only explicitly
     await page.getByRole("combobox", { name: "Active AI provider" }).click();
     await page.getByRole("option", { name: "OpenAI-compatible endpoint" }).click();
     await page.getByLabel("AI endpoint", { exact: true }).fill(endpoint);
-    await page.getByLabel("AI provider model", { exact: true }).fill("research-test");
-    await page.keyboard.press("Escape");
+    await page.getByRole("combobox", { name: "AI provider model", exact: true }).click();
+    await page.getByRole("option", { name: "research-test", exact: true }).click();
+    await page.getByRole("combobox", { name: "Reasoning level", exact: true }).click();
+    await page.getByRole("option", { name: "High", exact: true }).click();
+    await page.getByRole("dialog", { name: "SuperLearn Settings" }).getByRole("button", { name: "Close", exact: true }).click();
 
     const inputs = await page.evaluate(async ({ path, pdfSrc }) => {
       const loaded = performance.getEntriesByType("resource").find((entry) => new URL(entry.name).pathname === path);
@@ -112,7 +128,13 @@ test("streams connected PDF and mentioned context, then produces only explicitly
     await expect(first.getByText("The study improved sleep.")).toBeVisible();
     await expect(first.getByRole("status")).toHaveCount(0);
     await expect(page.getByText("AI description", { exact: true })).toHaveCount(0);
+    await expect(first.getByTestId("chat-markdown").locator(".katex")).toHaveCount(2);
+    await expect(first.getByTestId("chat-markdown").locator(".katex-display")).toHaveCount(1);
+    await expect(first.getByTestId("chat-markdown").locator("code")).toHaveText(String.raw`\(keep this as code\)`);
+    await first.getByRole("button", { name: /open.*(inspector|reader)/i }).click();
+    await expect(page.getByTestId("inspector-source-markdown").locator(".katex")).toHaveCount(2);
     expect(calls[0].model).toBe("research-test");
+    expect(calls[0].reasoning_effort).toBe("high");
     expect(calls[0].messages[1].content).toContain("The trial improved sleep in 18 participants.");
     expect(calls[0].messages[1].content).toContain("Participants wore activity monitors.");
     expect(calls[0].messages[1].content).not.toContain("Unrelated private context.");
@@ -137,6 +159,8 @@ test("streams connected PDF and mentioned context, then produces only explicitly
     const descriptions = page.locator(".react-flow__node-browserCard");
     await expect(descriptions.getByText("Biology notes", { exact: true })).toBeVisible();
     await expect(descriptions.getByText("Study design", { exact: true })).toBeVisible();
+    await expect(descriptions.locator(".katex")).toHaveCount(1);
+    expect(calls[1].reasoning_effort).toBe("high");
     await expect(page.getByText("Unexpected extra output", { exact: true })).toHaveCount(0);
     expect(calls[1].messages[1].content).toContain("The trial improved sleep in 18 participants.");
     expect(calls[1].messages[1].content).toContain("Participants wore activity monitors.");
@@ -188,7 +212,7 @@ test("Chat Nodes use the shared local CLI AI provider and model configured for A
         invocation_hint: "claude -p <prompt>",
       },
     ]);
-    s.updateCliSettings({ mode: "claude", modelOverride: "sonnet" });
+    s.updateCliSettings({ mode: "claude", modelOverride: "sonnet", reasoningEffort: "high" });
 
     const note = s.createFieldNote("Clinical note", undefined, { x: -300, y: 80 });
     s.updateFieldNote(note.id, { html: "<p>Lithium stabilizes circadian rhythm.</p>" });
@@ -205,12 +229,123 @@ test("Chat Nodes use the shared local CLI AI provider and model configured for A
   await expect(chatCard.getByText("Answered via shared provider.")).toBeVisible();
 
   const calls = await page.evaluate(
-    () => (window as unknown as { __CHAT_CLI_CALLS__: Array<{ provider_id: string; model?: string; prompt: string }> }).__CHAT_CLI_CALLS__
+    () => (window as unknown as { __CHAT_CLI_CALLS__: Array<{ provider_id: string; model?: string; prompt: string; reasoning_effort?: string }> }).__CHAT_CLI_CALLS__
   );
   expect(calls).toHaveLength(1);
   expect(calls[0].provider_id).toBe("claude");
   expect(calls[0].model).toBe("sonnet");
+  expect(calls[0].reasoning_effort).toBe("high");
   expect(calls[0].prompt).toContain("Lithium stabilizes circadian rhythm.");
+});
+
+test("connected image cards and embedded note images reach the endpoint as vision inputs", async ({ page }) => {
+  await blankCanvas(page);
+  const requests: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+  await page.route("https://vision.example.test/v1/chat/completions", async (route) => {
+    requests.push(route.request().postDataJSON());
+    await route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: 'data: {"choices":[{"delta":{"content":"## Images analyzed"}}]}\n\ndata: [DONE]\n\n',
+      headers: { "Access-Control-Allow-Origin": "*" },
+    });
+  });
+  const input = await page.evaluate(async (path) => {
+    const loaded = performance.getEntriesByType("resource").find((entry) => new URL(entry.name).pathname === path);
+    const { useInvestigationStore: store }: { useInvestigationStore: Store } = await import(loaded?.name ?? path);
+    const s = store.getState();
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 8;
+    const context = canvas.getContext("2d")!;
+    const png = (color: string) => {
+      context.fillStyle = color;
+      context.fillRect(0, 0, 8, 8);
+      return canvas.toDataURL("image/png");
+    };
+    const diagram = png("red");
+    const noteImage = png("blue");
+    const unrelatedImage = png("green");
+    const image = s.createImageNode("Red diagram", diagram, { x: -500, y: -300 });
+    const note = s.createFieldNote("Image-only note", undefined, { x: -500, y: 120 });
+    s.updateFieldNote(note.id, { html: '<p><img src="' + noteImage + '" alt="Blue figure"></p>' });
+    s.createImageNode("Unconnected image", unrelatedImage, { x: -500, y: 500 });
+    const chat = s.createChatNode({ x: 200, y: 50 });
+    s.addEvidenceEdge(image.id, chat.id, "SUPPORTS");
+    s.addEvidenceEdge(chat.id, note.id, "SUPPORTS");
+    s.updateCliSettings({ mode: "endpoint", endpoint: "https://vision.example.test/v1", modelOverride: "vision-test" });
+    return { chatId: chat.id, diagram, noteImage, unrelatedImage };
+  }, storePath);
+
+  const chat = node(page, input.chatId);
+  await chat.getByRole("textbox", { name: "Chat prompt", exact: true }).fill("Compare the two images.");
+  await chat.getByRole("button", { name: "Send Chat prompt" }).click();
+  await expect(chat.getByRole("heading", { name: "Images analyzed" })).toBeVisible();
+  expect(requests).toHaveLength(1);
+  const content = requests[0].messages.find((message) => message.role === "user")?.content as Array<{
+    type: string; text?: string; image_url?: { url: string };
+  }>;
+  expect(content[0].text).toContain("Red diagram");
+  expect(content[0].text).toContain("Image-only note");
+  const attached = content.filter((part) => part.type === "image_url").map((part) => part.image_url?.url);
+  expect(attached).toEqual([input.diagram, input.noteImage]);
+  expect(attached).not.toContain(input.unrelatedImage);
+});
+
+test("shared CLI receives the bytes of connected images including vault-relative note assets", async ({ page }) => {
+  await blankCanvas(page);
+  const pixel = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 4;
+    const ctx = canvas.getContext("2d")!;
+    ctx.fillStyle = "#834acd";
+    ctx.fillRect(0, 0, 4, 4);
+    return canvas.toDataURL("image/png");
+  });
+  await page.route("**/assets/chat-figure.png", (route) => route.fulfill({
+    contentType: "image/png",
+    body: Buffer.from(pixel.split(",")[1], "base64"),
+  }));
+  const input = await page.evaluate(async ({ path, pixel }) => {
+    const loadModule = async (modulePath: string) => {
+      const loaded = performance.getEntriesByType("resource").find((entry) => new URL(entry.name).pathname === modulePath);
+      return import(loaded?.name ?? modulePath);
+    };
+    const { useInvestigationStore: store }: { useInvestigationStore: Store } = await loadModule(path);
+    const { getPlatform, setPlatformAdapter } = await loadModule("/src/kernel/platform/index.ts");
+    const calls: Array<{ provider_id: string; prompt: string; images?: AiPromptImage[] }> = [];
+    Object.assign(window, { chatImageRequests: calls });
+    const platform = getPlatform();
+    setPlatformAdapter({
+      ...platform,
+      cli: { ...platform.cli, streamPrompt: async (request: typeof calls[number], emit: (text: string) => void) => {
+        calls.push(request);
+        emit("## Visual answer");
+      } },
+    });
+    const s = store.getState();
+    s.setCliProviders([{ id: "agy", name: "Antigravity", binary: "agy", resolved_path: "/usr/bin/agy",
+      available: true, version: "1.6.1", models: ["vision-test"], description: "", invocation_hint: "" }]);
+    s.updateCliSettings({ mode: "agy", modelOverride: "vision-test" });
+    const image = s.createImageNode("Purple figure", pixel, { x: -450, y: -220 });
+    const note = s.createFieldNote("Experiment", undefined, { x: -450, y: 180 });
+    s.updateFieldNote(note.id, { html: '<p>Experimental findings.</p><p><img src="assets/chat-figure.png" alt="Chart"></p><img src="assets/chat-figure.png">' });
+    const chat = s.createChatNode({ x: 160, y: 50 });
+    s.addEvidenceEdge(image.id, chat.id, "SUPPORTS");
+    s.addEvidenceEdge(note.id, chat.id, "SUPPORTS");
+    return { chatId: chat.id };
+  }, { path: storePath, pixel });
+  const chat = node(page, input.chatId);
+  await chat.getByRole("textbox", { name: "Chat prompt", exact: true }).fill("Analyze the visuals.");
+  await chat.getByRole("button", { name: "Send Chat prompt" }).click();
+  await expect(chat.getByRole("heading", { name: "Visual answer" })).toBeVisible();
+  const calls = await page.evaluate(() => (window as unknown as {
+    chatImageRequests: Array<{ provider_id: string; prompt: string; images: AiPromptImage[] }>;
+  }).chatImageRequests);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].provider_id).toBe("agy");
+  expect(calls[0].prompt).toContain("Experimental findings.");
+  expect(calls[0].images.map((image) => image.dataUrl)).toEqual([pixel, pixel]);
+  expect(calls[0].images.map((image) => image.label)).toEqual(["Image 1: Purple figure", "Image 2: Experiment — Chart"]);
 });
 
 test("turns typed and existing Markdown bullets into checkboxes and chains notes left and right", async ({ page }) => {

@@ -60,6 +60,7 @@ interface SourceInspectorViewProps {
 
 export function SourceInspectorView({ activeSource, onCollapse }: SourceInspectorViewProps) {
   const session = useInvestigationStore((s) => s.getActiveSession());
+  const sessions = useInvestigationStore((state) => state.sessions);
   const fullArticle = useInvestigationStore((state) =>
     activeSource.sectionView?.showFull
       ? state
@@ -128,16 +129,16 @@ export function SourceInspectorView({ activeSource, onCollapse }: SourceInspecto
   } = useSourceSideNote(source.id, source.userNote, updateSourceNote);
 
   const handleAddHighlightWithToast = useCallback(
-    (sourceId: string, text: string, color: HighlightColor = "yellow") => {
-      const created = addSourceHighlight(sourceId, text, color);
+    (sourceId: string, text: string, color: HighlightColor = "yellow", occurrence?: number, stackEntryId?: string) => {
+      const created = addSourceHighlight(sourceId, text, color, occurrence, stackEntryId);
       if (created) toast.success("Highlighted passage");
     },
     [addSourceHighlight]
   );
 
   const handleExtractQuoteWithToast = useCallback(
-    (sourceId: string, quoteText: string, seeLater?: boolean) => {
-      const created = extractQuoteToNote(sourceId, quoteText, seeLater);
+    (sourceId: string, quoteText: string, seeLater?: boolean, anchor?: { highlightId?: string; occurrence?: number; stackEntryId?: string }) => {
+      const created = extractQuoteToNote(sourceId, quoteText, seeLater, anchor);
       if (seeLater) toast.success("Saved for later in Subgoals");
       else toast.success(`Extracted note "${created.title}"`);
     },
@@ -161,6 +162,8 @@ export function SourceInspectorView({ activeSource, onCollapse }: SourceInspecto
     captureSelection,
     handleHighlightSelection,
     handleExtract,
+    copySelection,
+    readSelection,
   } = useSourceTextSelection(
     source,
     handleAddHighlightWithToast,
@@ -168,8 +171,8 @@ export function SourceInspectorView({ activeSource, onCollapse }: SourceInspecto
   );
 
   const references = useMemo(
-    () => (isChat ? getChatReferences(session).filter((item) => item.id !== source.id) : []),
-    [isChat, session, source.id]
+    () => (isChat ? getChatReferences(session, sessions).filter((item) => item.id !== source.id) : []),
+    [isChat, session, sessions, source.id]
   );
 
   const renderedMarkdown = useMemo(() => {
@@ -404,7 +407,7 @@ export function SourceInspectorView({ activeSource, onCollapse }: SourceInspecto
                             sendPrompt();
                           }
                         }}
-                        placeholder="Ask about your connected cards…"
+                        placeholder="Ask about your cards, or use /research, /papers or /explain…"
                         className="w-full resize-none rounded-lg border border-violet-200/90 bg-white px-2.5 py-2 text-xs leading-relaxed text-zinc-900 placeholder:text-zinc-400 focus:border-violet-400 focus:outline-none"
                       />
                       <div className="flex items-center justify-end gap-2">
@@ -494,6 +497,9 @@ export function SourceInspectorView({ activeSource, onCollapse }: SourceInspecto
                     return (
                       <div
                         key={entry.id}
+                        data-passage-stack-entry={entry.id}
+                        onMouseUp={captureSelection}
+                        onKeyUp={captureSelection}
                         onClick={() => cycleStackedWebNote(source.id, idx, true)}
                         className={`cursor-pointer rounded-xl border p-3.5 transition-colors ${
                           isTop
@@ -501,9 +507,10 @@ export function SourceInspectorView({ activeSource, onCollapse }: SourceInspecto
                             : "border-zinc-200 bg-white hover:border-zinc-300"
                         }`}
                       >
-                        <p className="text-[13px] leading-relaxed text-zinc-800">
-                          &ldquo;{entry.sentence}&rdquo;
-                        </p>
+                        {source.highlights?.some(h => h.stackEntryId === entry.id) ? (
+                          <RichMarkdown content={entry.sentence} highlights={source.highlights.filter(h => h.stackEntryId === entry.id)}
+                            onHighlightClick={hl => { setSelectedSnippet(""); setActiveHighlight(hl); }} />
+                        ) : <p data-passage-source-text className="text-[13px] leading-relaxed text-zinc-800">&ldquo;{entry.sentence}&rdquo;</p>}
                         <div className="mt-2 flex items-center justify-between gap-2 text-[10.5px] text-zinc-500">
                           <span className="truncate">
                             {entry.author ? `${entry.author} · ` : ""}
@@ -534,12 +541,22 @@ export function SourceInspectorView({ activeSource, onCollapse }: SourceInspecto
                   {renderedMarkdown && (
                     <RichMarkdown
                       content={renderedMarkdown}
-                      highlights={progress?.pending ? undefined : source.highlights}
+                      aiMath={isChat || Boolean(source.aiDescription)}
+                      highlights={progress?.pending ? undefined : source.highlights?.filter(h => !source.sectionView || (h.fullArticle ?? false) === Boolean(source.sectionView.showFull))}
                       onHighlightClick={(hl) => {
                         setSelectedSnippet("");
                         setActiveHighlight(hl);
                       }}
                       onLinkClick={async (url, label) => {
+                        const state = useInvestigationStore.getState();
+                        const session = state.getActiveSession();
+                        const stack = session.archives.find((item) => item.stack && item.memberIds.includes(source.id));
+                        const existing = stack && session.sources.find((item) => stack.memberIds.includes(item.id) && item.url === url);
+                        if (stack && existing) {
+                          state.setStackMember(stack.id, existing.id);
+                          state.setSelectedItem({ type: "source", id: existing.id });
+                          return;
+                        }
                         const id = toast.loading(`Loading "${label}" onto canvas...`);
                         try {
                           const article = await fetchUrlArticle(url);
@@ -553,7 +570,7 @@ export function SourceInspectorView({ activeSource, onCollapse }: SourceInspecto
                   )}
                   {progress?.pending && (
                     <span role="status" className="mt-2 inline-block text-xs text-violet-700">
-                      {renderedMarkdown ? "Generating…" : "Gathering context and generating…"}
+                      {renderedMarkdown ? "Generating…" : progress.phase || "Gathering context and generating…"}
                     </span>
                   )}
                   {isChat && !progress?.pending && !renderedMarkdown && hasChatResults && (
@@ -569,10 +586,9 @@ export function SourceInspectorView({ activeSource, onCollapse }: SourceInspecto
         <ContextMenuContent>
           <ContextMenuItem
             onSelect={() => {
-              const selection = window.getSelection();
-              const text = selection?.toString().trim() || source.excerpt;
-              extractQuoteToNote(source.id, text, true);
-              selection?.removeAllRanges();
+              const selection = readSelection();
+              extractQuoteToNote(source.id, selection.text || source.excerpt, true, selection);
+              window.getSelection()?.removeAllRanges();
               toast.success("Saved for later in Subgoals");
             }}
           >
@@ -581,12 +597,12 @@ export function SourceInspectorView({ activeSource, onCollapse }: SourceInspecto
           </ContextMenuItem>
           <ContextMenuItem
             onSelect={() => {
-              const sel = window.getSelection()?.toString().trim() || "";
-              if (sel.length < 3) {
+              const selection = readSelection();
+              if (selection.text.length < 3) {
                 toast.info("Select text to highlight");
                 return;
               }
-              addSourceHighlight(source.id, sel, "yellow");
+              addSourceHighlight(source.id, selection.text, "yellow", selection.occurrence, selection.stackEntryId);
               window.getSelection()?.removeAllRanges();
               toast.success("Highlighted passage");
             }}
@@ -596,11 +612,8 @@ export function SourceInspectorView({ activeSource, onCollapse }: SourceInspecto
           </ContextMenuItem>
           <ContextMenuItem
             onSelect={() => {
-              const sel = window.getSelection()?.toString().trim() || "";
-              const created = extractQuoteToNote(
-                source.id,
-                sel.length >= 4 ? sel : source.excerpt
-              );
+              const selection = readSelection();
+              const created = extractQuoteToNote(source.id, selection.text.length >= 4 ? selection.text : source.excerpt, false, selection);
               toast.success(`Extracted note "${created.title}"`);
             }}
           >
@@ -632,6 +645,7 @@ export function SourceInspectorView({ activeSource, onCollapse }: SourceInspecto
         activeHighlight={activeHighlight}
         onHighlightSelection={handleHighlightSelection}
         onExtract={handleExtract}
+            onCopySelection={copySelection}
         onExtractQuote={handleExtractQuoteWithToast}
         onRemoveHighlight={handleRemoveHighlightWithToast}
         onDismissActiveHighlight={() => setActiveHighlight(null)}

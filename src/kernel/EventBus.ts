@@ -16,6 +16,8 @@ export interface KernelEventMap {
   "canvas:new-flashcard": undefined;
   "canvas:fit": undefined;
   "canvas:focus-card": { cardId: string };
+  "meta:run": { nodeId: string };
+  "meta:select-part": { nodeId: string; key?: string };
   "canvas:research-action": ResearchCanvasActionEvent;
   "command:executed": { actionId: string; handled: boolean };
   "plugin:registered": { pluginId: string };

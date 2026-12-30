@@ -1,9 +1,12 @@
+import { runCommandAction } from "@/lib/commandActions";
+import { PassageLibrary } from "@/plugins/passages/PassageLibrary";
 import React, { Component, useCallback, useEffect } from "react";
 import {
   Command,
   Compass,
   FolderKanban,
   HardDrive,
+  Highlighter,
   MoreHorizontal,
   PanelLeft,
   PanelRight,
@@ -578,6 +581,9 @@ export function App() {
                       ⌘O
                     </span>
                   </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => runCommandAction("highlightLibrary")}>
+                    <span className="flex items-center gap-2"><Highlighter className="h-3.5 w-3.5 text-amber-600" />Highlight library</span>
+                  </DropdownMenuItem>
                   <DropdownMenuItem
                     onSelect={() => setVaultManagerOpen(true, "home")}
                   >
@@ -719,6 +725,7 @@ export function App() {
 
           <CommandPalette />
           <QuickSwitcherModal />
+          <PassageLibrary />
           <SettingsDialog />
           <CliEngineDialog />
           <CaseHubModal />

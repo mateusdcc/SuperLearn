@@ -2,6 +2,7 @@ import type {
   CliProviderInfo,
   ClippedArticle,
   LinkPreviewData,
+  PaperCitationsResponse,
   SearchResultItem,
   SentenceMatchItem,
 } from "@/types/investigation";
@@ -14,6 +15,7 @@ import type {
   VaultLoadResult,
   VaultRegistry,
   WebSearchOptions,
+  WebSourceFilter,
 } from "./ports";
 import { fetchLinkPreviewInBrowser, normalizeWikiLangs } from "./webSearchHelpers";
 
@@ -50,6 +52,7 @@ export function createTauriPlatformAdapter(): PlatformPort {
   return {
     cli: {
       detectProviders: () => tauriInvoke<CliProviderInfo[]>("detect_cli_providers"),
+      listEndpointModels: (request) => tauriInvoke<string[]>("list_ai_endpoint_models", { request }),
       runPrompt: (request: CliPromptRequest) =>
         tauriInvoke<CliPromptResponse>("run_cli_prompt", { request }),
       streamPrompt: async (
@@ -73,11 +76,11 @@ export function createTauriPlatformAdapter(): PlatformPort {
     search: {
       searchWebSources: (
         query: string,
-        sourceFilter: "all" | "wikipedia" | "arxiv" | "web" = "all",
+        sourceFilter: WebSourceFilter = "all",
         options?: WebSearchOptions
       ) => {
         const langs = normalizeWikiLangs(options?.wikipediaLanguages);
-        const maxResults = Math.max(4, Math.min(24, options?.maxResults ?? 8));
+        const maxResults = Math.max(4, Math.min(32, options?.maxResults ?? 8));
         return tauriInvoke<SearchResultItem[]>("search_web_sources", {
           query,
           sourceFilter,
@@ -100,8 +103,26 @@ export function createTauriPlatformAdapter(): PlatformPort {
         });
       },
 
-      fetchUrlArticle: (url: string) =>
-        tauriInvoke<ClippedArticle>("fetch_url_article", { url }),
+      fetchUrlArticle: (url: string, options?: { useJinaReader?: boolean }) =>
+        tauriInvoke<ClippedArticle>("fetch_url_article", {
+          url,
+          useJinaReader: options?.useJinaReader,
+        }),
+
+      fetchRemotePdf: async (url: string, fallbackFileName?: string) => {
+        const bytes = await tauriInvoke<ArrayBuffer>("fetch_remote_pdf", { url });
+        const rawName =
+          fallbackFileName ||
+          decodeURIComponent(url.split("?")[0].split("/").pop() || "paper.pdf");
+        const name = /\.pdf$/i.test(rawName) ? rawName : `${rawName}.pdf`;
+        return new File([bytes], name, { type: "application/pdf" });
+      },
+
+      fetchPaperCitations: (identifier: string, limit = 10) =>
+        tauriInvoke<PaperCitationsResponse>("fetch_paper_citations", {
+          identifier,
+          limit,
+        }),
 
       getCachedLinkPreview: (url: string) =>
         linkPreviewCache.get(url.trim()) || null,
@@ -216,6 +237,7 @@ export function createTauriPlatformAdapter(): PlatformPort {
 
     system: {
       isDesktop: true,
+      setDiscordPresence: (request) => tauriInvoke<void>("set_discord_presence", { request }),
       pickDirectoryDialog: (prompt?: string) =>
         tauriInvoke<string | null>("pick_directory_dialog", {
           prompt: prompt ?? null,

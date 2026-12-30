@@ -2,6 +2,7 @@ import type React from "react";
 import { navigateWorkspace } from "@/lib/workspaceNavigation";
 import {
   Archive,
+  ChartColumn,
   BookOpenText,
   Compass,
   FilePlus2,
@@ -75,6 +76,8 @@ function iconForAction(id: CommandActionId): React.ReactNode {
       return <FileUp className="h-3.5 w-3.5 text-rose-600" />;
     case "addImage":
       return <ImagePlus className="h-3.5 w-3.5 text-emerald-600" />;
+    case "newGraph":
+      return <ChartColumn className="h-3.5 w-3.5 text-indigo-600" />;
     case "newGoal":
       return <Target className="h-3.5 w-3.5 text-zinc-500" />;
     case "newFlashcard":

@@ -7,6 +7,8 @@ export type CanvasEntityKind =
   | "note"
   | "pdf"
   | "goal"
+  | "function"
+  | "graph"
   | "flashcard"
   | "archive"
   | "image"

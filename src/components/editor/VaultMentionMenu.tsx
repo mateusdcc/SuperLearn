@@ -70,7 +70,7 @@ export function VaultMentionMenu({
     <div
       role="listbox"
       data-testid={testId}
-      className="z-40 mt-2 rounded-xl border border-zinc-200/90 bg-white p-1.5 shadow-xl"
+      className="rounded-xl border border-zinc-200/90 bg-white p-1.5 shadow-xl"
     >
       <div className="flex items-center justify-between gap-2 px-2 py-1 text-[10px] font-medium text-zinc-400">
         <span className="truncate">
@@ -91,11 +91,11 @@ export function VaultMentionMenu({
               type="button"
               role="option"
               aria-selected={idx === activeIdx}
-              onMouseEnter={() => onHoverIdx?.(idx)}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                onSelect(cand);
+              onPointerMove={(event) => {
+                if (event.movementX || event.movementY) onHoverIdx?.(idx);
               }}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => onSelect(cand)}
               className={cn(
                 "flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors",
                 idx === activeIdx

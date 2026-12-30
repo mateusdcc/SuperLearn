@@ -42,15 +42,29 @@ async fn search_arxiv(client: &Client, query: &str, max_results: usize) -> Vec<S
         };
         let short_summary: String = summary.chars().take(300).collect();
 
+        let https_url = id_url.replace("http://", "https://");
+        let pdf_url = if https_url.contains("/abs/") {
+            Some(format!("{}.pdf", https_url.replace("/abs/", "/pdf/")))
+        } else {
+            None
+        };
+
         out.push(SearchResultItem {
             id: format!("arxiv-{}", idx),
             title,
-            url: id_url.replace("http://", "https://"),
+            url: https_url,
             snippet: short_summary,
             source_kind: "arxiv".to_string(),
             domain: "arxiv.org".to_string(),
             authors,
             published,
+            pdf_url,
+            citation_count: None,
+            doi: None,
+            venue: Some("arXiv".to_string()),
+            open_access: true,
+            tldr: None,
+            openalex_id: None,
         });
     }
     out

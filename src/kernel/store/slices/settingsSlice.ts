@@ -1,3 +1,4 @@
+import { resolveNoteMathSettings } from "@/types/noteMath";
 import { getChatSettings } from "@/lib/chatSettings";
 import type {
   AppSettings,
@@ -40,6 +41,7 @@ export const createSettingsSlice: StoreSliceCreator<SettingsSlice> = (
     set({
       appSettings: {
         ...DEFAULT_APP_SETTINGS,
+        highlightViews: get().appSettings.highlightViews,
         hotkeys: { ...DEFAULT_HOTKEYS },
         commandHotkeys: {},
       },
@@ -139,6 +141,7 @@ export const createSettingsSlice: StoreSliceCreator<SettingsSlice> = (
             ? {
                 ...DEFAULT_APP_SETTINGS,
                 ...parsed.appSettings,
+                noteMath: resolveNoteMathSettings(parsed.appSettings.noteMath),
                 hotkeys: {
                   ...DEFAULT_HOTKEYS,
                   ...(parsed.appSettings.hotkeys || {}),

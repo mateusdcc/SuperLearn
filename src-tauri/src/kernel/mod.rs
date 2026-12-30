@@ -1,6 +1,7 @@
 pub mod http;
 
 use crate::plugins::cli::CliRegistry;
+use crate::plugins::discord::DiscordPresence;
 use crate::plugins::research::ResearchRegistry;
 use std::future::Future;
 use std::path::PathBuf;
@@ -16,6 +17,7 @@ pub struct ActiveVaultState(pub Mutex<Option<PathBuf>>);
 pub struct KernelState {
     pub research: Arc<ResearchRegistry>,
     pub cli: Arc<CliRegistry>,
+    pub discord: DiscordPresence,
 }
 
 impl KernelState {
@@ -23,6 +25,7 @@ impl KernelState {
         Self {
             research: Arc::new(ResearchRegistry::with_default_providers()),
             cli: Arc::new(CliRegistry::with_default_providers()),
+            discord: DiscordPresence::default(),
         }
     }
 }

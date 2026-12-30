@@ -1,3 +1,7 @@
+import { copyPassageWithToast } from "@/plugins/passages/clipboard";
+import { openPassage } from "@/plugins/passages/passageNavigation";
+import { openPassageLibrary } from "@/plugins/passages/libraryState";
+import { Link2, Copy, ArrowUpRight } from "lucide-react";
 import React from "react";
 import {
   ChevronsRight,
@@ -88,8 +92,8 @@ export function PdfInspectorView({ entityId }: { entityId: string }) {
           onUpdatePdf={updatePdfNode}
           onAddHighlight={addPdfHighlight}
           onRemoveHighlight={removePdfHighlight}
-          onExtractQuote={(pid, page, text) => {
-            const created = extractPdfQuoteToNote(pid, page, text);
+          onExtractQuote={(pid, page, text, anchor) => {
+            const created = extractPdfQuoteToNote(pid, page, text, anchor);
             if (created) toast.success(`Extracted quote from p.${page} to note`);
           }}
           onExtractImage={(pid, page, title, src, dims) => {
@@ -113,7 +117,7 @@ export function PdfInspectorView({ entityId }: { entityId: string }) {
                 >
                   <button
                     type="button"
-                    onClick={() => updatePdfNode(pdf.id, { currentPage: hl.page })}
+                    onClick={() => openPassage({ kind: "pdf", cardId: pdf.id, type: "highlight", anchorId: hl.id, page: hl.page, quote: hl.text })}
                     className="min-w-0 flex-1 text-left"
                   >
                     <span
@@ -127,6 +131,9 @@ export function PdfInspectorView({ entityId }: { entityId: string }) {
                     <span className="text-zinc-700">{hl.text}</span>
                   </button>
                   <div className="flex shrink-0 items-center gap-0.5">
+                    <Button size="icon" variant="ghost" className="h-6 w-6" title="Copy passage link" onClick={() => copyPassageWithToast({ kind: "pdf", cardId: pdf.id, type: "highlight", anchorId: hl.id, page: hl.page, quote: hl.text })}><Link2 className="h-3 w-3" /></Button>
+                    <Button size="icon" variant="ghost" className="h-6 w-6" title="Copy passage embed" onClick={() => copyPassageWithToast({ kind: "pdf", cardId: pdf.id, type: "highlight", anchorId: hl.id, page: hl.page, quote: hl.text }, true)}><Copy className="h-3 w-3" /></Button>
+                    <Button size="icon" variant="ghost" className="h-6 w-6" title="Passage backlinks" onClick={() => openPassageLibrary("backlinks", pdf.id, hl.id)}><ArrowUpRight className="h-3 w-3" /></Button>
                     <button
                       type="button"
                       title="Extract highlight to linked Note"
@@ -134,7 +141,8 @@ export function PdfInspectorView({ entityId }: { entityId: string }) {
                         const created = extractPdfQuoteToNote(
                           pdf.id,
                           hl.page,
-                          hl.text
+                          hl.text,
+                          { highlightId: hl.id }
                         );
                         if (created) {
                           toast.success(`Extracted highlight p.${hl.page} to note`);

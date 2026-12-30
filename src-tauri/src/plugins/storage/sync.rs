@@ -63,7 +63,12 @@ fn scan_markdown_notes_in_dir(dir: &Path) -> Vec<ImportedNote> {
             })
             .unwrap_or_default();
 
+        let math_renderer = meta
+            .get("math renderer")
+            .filter(|value| matches!(value.as_str(), "LaTeX" | "Typst"))
+            .cloned();
         notes.push(ImportedNote {
+            math_renderer,
             id,
             title,
             body,
@@ -313,13 +318,19 @@ pub fn sync_vault_to_disk(
                 "groups": session.get("groups").unwrap_or(&json!([])),
                 "edges": session.get("edges").unwrap_or(&json!([])),
                 "goals": session.get("goals").unwrap_or(&json!([])),
+                "graphs": session.get("graphs").unwrap_or(&json!([])),
                 "flashcards": session.get("flashcards").unwrap_or(&json!([])),
                 "images": session.get("images").unwrap_or(&json!([])),
                 "pdfs": session.get("pdfs").unwrap_or(&json!([])),
                 "symlinks": session.get("symlinks").unwrap_or(&json!([])),
+                "bookmarks": session.get("bookmarks").unwrap_or(&json!([])),
+                "functions": session.get("functions").unwrap_or(&json!([])),
                 "subgoalAggregators": collect_metadata("notes", "subgoalAggregator"),
+                "noteMathRenderers": collect_metadata("notes", "mathRenderer"),
                 "noteAggregators": collect_metadata("notes", "aggregators"),
                 "sourceSectionViews": collect_metadata("sources", "sectionView"),
+                "sourceHighlights": collect_metadata("sources", "highlights"),
+                "notePassageContent": collect_metadata("notes", "html"),
                 "chatNodes": collect_metadata("sources", "chat"),
                 "aiDescriptions": collect_metadata("sources", "aiDescription"),
                 "cardLayouts": session.get("cardLayouts").unwrap_or(&json!({})),
@@ -394,9 +405,13 @@ pub fn sync_vault_to_disk(
                     let body_md = html_to_markdown_simple(html, plain);
                     let escaped_title = ntitle.replace('"', "\\\"");
                     let tags_yaml = tags.join(", ");
+                    let math_metadata = match note.get("mathRenderer").and_then(Value::as_str) {
+                        Some(renderer @ ("LaTeX" | "Typst")) => format!("Math Renderer: \"{}\"\n", renderer),
+                        _ => String::new(),
+                    };
                     let md_content = format!(
-                        "---\nid: {}\ntitle: \"{}\"\ncolor: {}\ntags: [{}]\nupdatedAt: \"{}\"\n---\n\n{}\n",
-                        nid, escaped_title, color, tags_yaml, updated_at, body_md
+                        "---\nid: {}\ntitle: \"{}\"\ncolor: {}\ntags: [{}]\nupdatedAt: \"{}\"\n{}---\n\n{}\n",
+                        nid, escaped_title, color, tags_yaml, updated_at, math_metadata, body_md
                     );
 
                     if fs::write(vault_path.join(&file_rel), md_content).is_ok() {

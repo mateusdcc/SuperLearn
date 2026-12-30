@@ -5,7 +5,7 @@ import type {
   SearchResultItem,
   SentenceMatchItem,
 } from "@/types/investigation";
-import type { SentenceSearchOptions, WebSearchOptions } from "./ports";
+import type { SentenceSearchOptions, WebSearchOptions, WebSourceFilter } from "./ports";
 
 export function normalizeWikiLangs(langs?: string[]): string[] {
   const clean = (langs || [])
@@ -191,7 +191,7 @@ export function parseWikiHtmlInBrowser(
 
 export async function searchWikipediaInBrowser(
   query: string,
-  sourceFilter: "all" | "wikipedia" | "arxiv" | "web" = "all",
+  sourceFilter: WebSourceFilter = "all",
   options?: WebSearchOptions
 ): Promise<SearchResultItem[]> {
   const langs = normalizeWikiLangs(options?.wikipediaLanguages);
@@ -209,7 +209,8 @@ export async function searchWikipediaInBrowser(
     langs.map(async (lang): Promise<SearchResultItem[]> => {
       try {
         const resp = await fetch(
-          `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encoded}&format=json&origin=*&srlimit=${perLang}`
+          `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encoded}&format=json&origin=*&srlimit=${perLang}`,
+          { signal: AbortSignal.timeout(8000) }
         );
         const data = await resp.json();
         const list = (data?.query?.search || []) as Array<{

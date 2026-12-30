@@ -273,6 +273,8 @@ export function getVisibleCardIdSet(
   for (const s of session.sources) if (!hiddenInsideArchive.has(s.id)) rootIds.add(s.id);
   for (const n of session.notes) if (!hiddenInsideArchive.has(n.id)) rootIds.add(n.id);
   for (const g of session.goals || []) if (!hiddenInsideArchive.has(g.id)) rootIds.add(g.id);
+  for (const g of session.graphs || []) if (!hiddenInsideArchive.has(g.id)) rootIds.add(g.id);
+  for (const fn of session.functions || []) if (!hiddenInsideArchive.has(fn.id)) rootIds.add(fn.id);
   for (const f of session.flashcards || []) if (!hiddenInsideArchive.has(f.id)) rootIds.add(f.id);
   for (const img of session.images || []) if (!hiddenInsideArchive.has(img.id)) rootIds.add(img.id);
   for (const pdf of session.pdfs || []) if (!hiddenInsideArchive.has(pdf.id)) rootIds.add(pdf.id);

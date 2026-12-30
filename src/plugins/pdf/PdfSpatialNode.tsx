@@ -46,9 +46,9 @@ export interface PdfNodeData extends Record<string, unknown> {
   onAddHighlight: (
     pdfId: string,
     hl: Omit<PdfHighlight, "id" | "createdAt">
-  ) => void;
+  ) => PdfHighlight | null;
   onRemoveHighlight: (pdfId: string, highlightId: string) => void;
-  onExtractQuote: (pdfId: string, page: number, text: string) => void;
+  onExtractQuote: (pdfId: string, page: number, text: string, anchor?: { highlightId?: string; rects?: PdfHighlight["rects"] }) => void;
   onExtractImage: (
     pdfId: string,
     page: number,
@@ -75,7 +75,7 @@ export const PdfSpatialNode = React.memo(function PdfSpatialNode({
       data-pdf-node="true"
       data-pdf-id={pdf.id}
       className={cn(
-        "group relative flex h-full w-full flex-col overflow-hidden rounded-xl border shadow-xs transition-shadow",
+        "group relative flex h-full w-full flex-col rounded-xl border shadow-xs transition-shadow",
         palette.card,
         selected && "ring-2 ring-zinc-900/20 shadow-md",
         data.isConnectSource && "ring-2 ring-blue-500"
@@ -201,6 +201,7 @@ export const PdfSpatialNode = React.memo(function PdfSpatialNode({
 
       {/* Interactive PDF Viewer Body */}
       {!data.collapsed && (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-b-xl">
         <PdfDocumentViewer
           pdf={pdf}
           vaultPath={data.vaultPath ?? null}
@@ -212,6 +213,7 @@ export const PdfSpatialNode = React.memo(function PdfSpatialNode({
           onExtractImage={data.onExtractImage}
           onOpenInspector={data.onOpenInspector}
         />
+        </div>
       )}
     </div>
   );

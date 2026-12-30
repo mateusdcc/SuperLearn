@@ -5,7 +5,9 @@ pub mod plugins;
 
 use crate::commands::menu::build_app_menu;
 use crate::kernel::{ActiveVaultState, KernelState};
-use crate::plugins::{storage, web_capture};
+use crate::plugins::storage;
+#[cfg(target_os = "macos")]
+use crate::plugins::web_capture;
 use std::sync::Mutex;
 use tauri::http::{header::CONTENT_TYPE, Response, StatusCode};
 use tauri::{Emitter, Manager};
@@ -82,13 +84,17 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::cli::detect_cli_providers,
+            commands::discord::set_discord_presence,
             commands::cli::run_cli_prompt,
             commands::cli::stream_cli_prompt,
             commands::chat::stream_chat,
+            commands::chat::list_ai_endpoint_models,
             commands::web_capture::capture_web_region,
             commands::research::search_web_sources,
             commands::research::search_sentences_in_context,
             commands::research::fetch_url_article,
+            commands::research::fetch_remote_pdf,
+            commands::research::fetch_paper_citations,
             commands::research::fetch_link_preview,
             commands::storage::save_workspace_state,
             commands::storage::load_workspace_state,

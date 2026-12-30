@@ -46,6 +46,7 @@ test.describe("Microkernel + SOLID Architecture Verification", () => {
     expect(summary!.nodeTypes).toEqual(
       expect.arrayContaining([
         "sectionGroup",
+        "graphCard",
         "browserCard",
         "chatCard",
         "noteCard",

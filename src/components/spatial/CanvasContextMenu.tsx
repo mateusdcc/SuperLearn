@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Eye, EyeOff, Link2 } from "lucide-react";
+import { SlidersHorizontal, Bookmark, BookmarkMinus, Play, Eye, EyeOff, Link2, Trash2, Maximize2, Archive, FolderPlus } from "lucide-react";
+import { resolveBookmarkTarget } from "@/lib/bookmarks";
 import { dispatchResearchCanvasAction } from "@/lib/commandActions";
 import {
   isContextMenuItemVisible,
@@ -29,6 +30,11 @@ export function CanvasContextMenu({
   const overrides = useInvestigationStore(
     (s) => s.appSettings.contextMenuOverrides
   );
+  const sessions = useInvestigationStore((s) => s.sessions);
+  const session = useInvestigationStore((s) => s.getActiveSession());
+  const bookmarkId = target && ("nodeId" in target ? target.nodeId : "groupId" in target ? target.groupId : undefined);
+  const bookmarkTarget = bookmarkId ? resolveBookmarkTarget(session, bookmarkId, sessions) : undefined;
+  const bookmarked = bookmarkTarget && sessions[bookmarkTarget.caseId]?.bookmarks?.includes(bookmarkTarget.id);
   const [pos, setPos] = useState<{ left: number; top: number }>({
     left: target?.x ?? 0,
     top: target?.y ?? 0,
@@ -51,7 +57,7 @@ export function CanvasContextMenu({
       if (e.key === "Escape") onClose();
     };
     const handlePointerDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node) && !(e.target as Element).closest?.("[data-nodes-submenu]")) {
         onClose();
       }
     };
@@ -70,6 +76,7 @@ export function CanvasContextMenu({
     fn();
   };
 
+  const functionKind = target.kind === "function" ? session.functions?.find(fn => fn.id === target.nodeId)?.kind : undefined;
   const nodeMeta = "nodeId" in target ? actions.getNodeMeta(target.nodeId) : null;
   const effectiveContextId: ContextMenuContextId =
     target.kind === "browser" && nodeMeta?.isChat
@@ -89,8 +96,13 @@ export function CanvasContextMenu({
       data-context-menu-kind={effectiveContextId}
       style={{ left: pos.left, top: pos.top }}
       onContextMenu={(e) => e.preventDefault()}
-      className="fixed z-50 max-h-[calc(100dvh-16px)] min-w-[228px] overflow-y-auto rounded-xl border border-zinc-200 bg-white/98 p-1.5 text-zinc-800 shadow-xl backdrop-blur-md"
+      className="canvas-menu-glass fixed z-50 max-h-[calc(100dvh-16px)] min-w-[228px] overflow-y-auto rounded-xl p-1.5 text-zinc-800 shadow-xl"
     >
+      {bookmarkTarget && show("node.bookmark") && (
+        <MenuItem icon={bookmarked ? <BookmarkMinus className="h-3.5 w-3.5 text-amber-600" /> : <Bookmark className="h-3.5 w-3.5 text-amber-600" />}
+          label={bookmarked ? "Unbookmark node" : "Bookmark node"}
+          onClick={() => run(() => dispatchResearchCanvasAction("bookmarkToggle", bookmarkId ?? undefined))} />
+      )}
       {"nodeId" in target && nodeMeta && show("node.hide") && (
         <MenuItem
           icon={
@@ -121,6 +133,24 @@ export function CanvasContextMenu({
 
       {(target.kind === "pane" || target.kind === "multi") && (
         <PaneAndMultiMenu target={target} actions={actions} run={run} show={show} />
+      )}
+
+      {target.kind === "function" && (
+        <>
+          {show("function.runSplit") && <MenuItem icon={<Play className="h-3.5 w-3.5 text-violet-600" />} label={functionKind === "select" ? "Run Select meta node" : "Run Split function"} onClick={() => run(() => dispatchResearchCanvasAction(functionKind === "select" ? "runSelectFunction" : "runSplitFunction", target.nodeId))} />}
+          {show("node.zoom") && <MenuItem icon={<Maximize2 className="h-3.5 w-3.5" />} label="Zoom to function" onClick={() => run(() => actions.onZoomToNode(target.nodeId))} />}
+          {show("node.delete") && <MenuItem icon={<Trash2 className="h-3.5 w-3.5" />} label={functionKind === "select" ? "Delete Select meta node" : "Delete Split function"} danger onClick={() => run(() => dispatchResearchCanvasAction(functionKind === "select" ? "deleteSelectFunction" : "deleteSplitFunction", target.nodeId))} />}
+        </>
+      )}
+      {target.kind === "graph" && (
+        <>
+          {show("graph.openInspector") && <MenuItem icon={<SlidersHorizontal className="h-3.5 w-3.5" />} label="Edit Stats" onClick={() => run(() => dispatchResearchCanvasAction("graphToggleData", target.nodeId))} />}
+          {show("node.link") && <MenuItem icon={<Link2 className="h-3.5 w-3.5" />} label="Link to another card" onClick={() => run(() => actions.onStartLinkMode(target.nodeId))} />}
+          {show("node.zoom") && <MenuItem icon={<Maximize2 className="h-3.5 w-3.5" />} label="Zoom to Stats" onClick={() => run(() => actions.onZoomToNode(target.nodeId))} />}
+          {show("node.group") && <MenuItem icon={<FolderPlus className="h-3.5 w-3.5" />} label="Group Stats" onClick={() => run(() => actions.onGroupIds([target.nodeId]))} />}
+          {show("node.collapseArchive") && <MenuItem icon={<Archive className="h-3.5 w-3.5" />} label="Collapse into archive" onClick={() => run(() => actions.onCollapseIntoArchive([target.nodeId]))} />}
+          {show("node.delete") && <MenuItem icon={<Trash2 className="h-3.5 w-3.5" />} label="Delete Stats node" onClick={() => run(() => dispatchResearchCanvasAction("graphDelete", target.nodeId))} />}
+        </>
       )}
 
       {(target.kind === "browser" ||

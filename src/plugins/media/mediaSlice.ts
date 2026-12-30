@@ -1,3 +1,4 @@
+import { BOOKMARK_HEIGHT, BOOKMARK_WIDTH, getReferenceTarget } from "@/lib/bookmarks";
 import { uid } from "@/lib/utils";
 import type {
   CanvasCardLayout,
@@ -20,6 +21,19 @@ export const createMediaSlice: StoreSliceCreator<MediaSlice> = (
   { pushCheckpointInternal, triggerVaultSync, updateActiveSession }
 ) => {
   return {
+  setNodeBookmarked: (caseId, nodeId, bookmarked) => {
+    const session = get().sessions[caseId];
+    if (!session || (bookmarked && !getReferenceTarget(session, nodeId))) return false;
+    const existing = session.bookmarks ?? [];
+    if (existing.includes(nodeId) === bookmarked) return false;
+    set((state) => ({ sessions: { ...state.sessions, [caseId]: {
+      ...session, bookmarks: bookmarked ? [nodeId, ...existing] : existing.filter((id) => id !== nodeId),
+      lastUpdated: new Date().toISOString(),
+    } } }));
+    triggerVaultSync();
+    return true;
+  },
+
   createImageNode: (title, src, opts) => {
     pushCheckpointInternal("add image");
     const session = get().getActiveSession();
@@ -200,16 +214,9 @@ export const createMediaSlice: StoreSliceCreator<MediaSlice> = (
     const targetSession =
       state.sessions[targetCaseId] || createInitialSession(targetCaseDef);
 
-    // Verify target exists
-    const exists =
-      (targetKind === "note" && targetSession.notes.some((n) => n.id === targetId)) ||
-      (targetKind === "source" && targetSession.sources.some((s) => s.id === targetId)) ||
-      (targetKind === "goal" && (targetSession.goals || []).some((g) => g.id === targetId)) ||
-      (targetKind === "flashcard" && (targetSession.flashcards || []).some((f) => f.id === targetId)) ||
-      (targetKind === "image" && (targetSession.images || []).some((i) => i.id === targetId)) ||
-      (targetKind === "pdf" && (targetSession.pdfs || []).some((p) => p.id === targetId)) ||
-      (targetKind === "archive" && (targetSession.archives || []).some((a) => a.id === targetId));
-    if (!exists) return null;
+    // Validate the live target, never copy its contents.
+    if (getReferenceTarget(targetSession, targetId)?.kind !== targetKind) return null;
+    if (!opts?.bookmark && (targetKind === "graph" || targetKind === "group")) return null;
 
     const destCaseId = opts?.destCaseId ?? state.activeCaseId;
     const destCaseDef = state.cases.find((c) => c.id === destCaseId);
@@ -229,6 +236,7 @@ export const createMediaSlice: StoreSliceCreator<MediaSlice> = (
       targetId,
       targetKind,
       alias: opts?.alias,
+      bookmark: opts?.bookmark,
       createdAt: new Date().toISOString(),
     };
 
@@ -241,9 +249,9 @@ export const createMediaSlice: StoreSliceCreator<MediaSlice> = (
       (targetSession.archives || []).find((a) => a.memberIds.includes(targetId))?.id ?? null;
     const sameScope = targetCaseId === destCaseId && destArchiveId === origOwnerArchive;
 
-    const defaultWidth =
+    const defaultWidth = opts?.bookmark ? BOOKMARK_WIDTH :
       targetKind === "source" ? 360 : targetKind === "archive" ? 360 : 320;
-    const defaultHeight =
+    const defaultHeight = opts?.bookmark ? BOOKMARK_HEIGHT :
       targetKind === "image" ? 250 : targetKind === "source" ? 260 : 230;
     const defaultColor: CardColor = origLayout?.color ?? "lavender";
 

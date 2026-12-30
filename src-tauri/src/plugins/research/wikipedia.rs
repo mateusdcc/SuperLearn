@@ -66,6 +66,13 @@ async fn search_wikipedia_lang(
                     .get("timestamp")
                     .and_then(|v| v.as_str())
                     .map(|s| s.chars().take(10).collect()),
+                pdf_url: None,
+                citation_count: None,
+                doi: None,
+                venue: None,
+                open_access: true,
+                tldr: None,
+                openalex_id: None,
             })
         })
         .collect()

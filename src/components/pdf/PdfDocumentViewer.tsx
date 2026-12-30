@@ -1,3 +1,4 @@
+import { copyPassageWithToast, setActivePassage } from "@/plugins/passages/clipboard";
 import { getPdfBounds } from "@/lib/sourceViews";
 import { dispatchResearchCanvasAction } from "@/lib/commandActions";
 import { Scissors } from "lucide-react";
@@ -406,7 +407,7 @@ export function PdfDocumentViewer({
     (color: HighlightColor, explicitSel?: PendingSelection | null) => {
       const target = explicitSel ?? pendingSel;
       if (!target || !target.text) return;
-      onAddHighlight(pdf.id, {
+      const highlight = onAddHighlight(pdf.id, {
         page: target.page,
         text: target.text,
         color,
@@ -414,7 +415,9 @@ export function PdfDocumentViewer({
       });
       window.getSelection()?.removeAllRanges();
       setPendingSel(null);
+      if (highlight) setActivePassage({ kind: "pdf", cardId: pdf.id, type: "highlight", anchorId: highlight.id, page: highlight.page, quote: highlight.text });
       toast.success(`Highlighted on page ${target.page}`);
+      return highlight;
     },
     [pendingSel, onAddHighlight, pdf.id]
   );
@@ -1066,11 +1069,15 @@ export function PdfDocumentViewer({
                 ))}
               </div>
               <div className="flex items-center gap-1">
+                <button type="button" title="Copy passage link" onMouseDown={e => e.preventDefault()} onClick={() => {
+                  const highlight = commitHighlight("yellow");
+                  if (highlight) copyPassageWithToast({ kind: "pdf", cardId: pdf.id, type: "highlight", anchorId: highlight.id, page: highlight.page, quote: highlight.text });
+                }} className="rounded border border-amber-300 px-2 py-0.5">Link</button>
                 <button
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
-                    onExtractQuote(pdf.id, pendingSel.page, pendingSel.text);
+                    onExtractQuote(pdf.id, pendingSel.page, pendingSel.text, { rects: pendingSel.rects });
                     window.getSelection()?.removeAllRanges();
                     setPendingSel(null);
                   }}
@@ -1167,10 +1174,15 @@ export function PdfDocumentViewer({
                       (h) => h.page === p
                     )}
                     activeHighlightId={activeHighlightId}
-                    onSetActiveHighlight={setActiveHighlightId}
+                    onSetActiveHighlight={id => {
+                      setActiveHighlightId(id);
+                      const highlight = pdf.highlights.find(h => h.id === id);
+                      if (highlight) setActivePassage({ kind: "pdf", cardId: pdf.id, type: "highlight", anchorId: highlight.id, page: highlight.page, quote: highlight.text });
+                    }}
                     onSelectionCaptured={setPendingSel}
                     onCropComplete={(rect) => void extractRegionAsImage(p, rect)}
-                    onExtractQuote={(text) => onExtractQuote(pdf.id, p, text)}
+                    onExtractQuote={(text, highlightId) => onExtractQuote(pdf.id, p, text, { highlightId })}
+                    onCopyHighlight={(highlight, embed) => copyPassageWithToast({ kind: "pdf", cardId: pdf.id, type: "highlight", anchorId: highlight.id, page: highlight.page, quote: highlight.text }, embed)}
                     onRemoveHighlight={(hlId) =>
                       onRemoveHighlight(pdf.id, hlId)
                     }
@@ -1213,7 +1225,7 @@ export function PdfDocumentViewer({
           }}
           onExtractQuote={() => {
             if (pageMenu.selection) {
-              onExtractQuote(pdf.id, pageMenu.page, pageMenu.selection.text);
+              onExtractQuote(pdf.id, pageMenu.page, pageMenu.selection.text, { rects: pageMenu.selection.rects });
               window.getSelection()?.removeAllRanges();
               setPendingSel(null);
             }

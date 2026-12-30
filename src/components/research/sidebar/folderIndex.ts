@@ -16,7 +16,7 @@ export const CLUSTER_TONES: Record<CardColor, string> = {
 };
 export const CONNECTION_TONES: CardColor[] = ["sky", "sage", "lavender", "yellow", "rose"];
 
-export type MovableKind = "note" | "source" | "goal" | "flashcard" | "image" | "pdf" | "archive" | "symlink";
+export type MovableKind = "note" | "source" | "goal" | "graph" | "flashcard" | "image" | "pdf" | "archive" | "symlink";
 
 export interface DragMovePayload {
   kind: MovableKind;
@@ -61,6 +61,7 @@ export type ExplorerScope = {
   notes: CaseSessionState["notes"];
   sources: CaseSessionState["sources"];
   goals: CaseSessionState["goals"];
+  graphs: CaseSessionState["graphs"];
   flashcards: CaseSessionState["flashcards"];
   images: CaseSessionState["images"];
   pdfs: NonNullable<CaseSessionState["pdfs"]>;
@@ -84,6 +85,7 @@ export function indexFolder(root: CaseDefinition, session: CaseSessionState | un
     session?.notes,
     session?.sources,
     session?.goals,
+    session?.graphs,
     session?.flashcards,
     session?.images,
     session?.pdfs,
@@ -99,6 +101,7 @@ export function indexFolder(root: CaseDefinition, session: CaseSessionState | un
   const layouts = session?.cardLayouts ?? root.starterLayouts ?? {};
   const notes = session?.notes ?? root.starterNotes;
   const sources = session?.sources ?? root.starterSources;
+  const graphs = session?.graphs ?? root.starterGraphs ?? [];
   const goals = session?.goals ?? root.starterGoals ?? [];
   const flashcards = session?.flashcards ?? root.starterFlashcards ?? [];
   const images = session?.images ?? root.starterImages ?? [];
@@ -108,6 +111,7 @@ export function indexFolder(root: CaseDefinition, session: CaseSessionState | un
     ...notes,
     ...sources,
     ...goals,
+    ...graphs,
     ...flashcards,
     ...images,
     ...pdfs,
@@ -123,6 +127,7 @@ export function indexFolder(root: CaseDefinition, session: CaseSessionState | un
         notes: [],
         sources: [],
         goals: [],
+        graphs: [],
         flashcards: [],
         images: [],
         pdfs: [],
@@ -140,6 +145,7 @@ export function indexFolder(root: CaseDefinition, session: CaseSessionState | un
 
   for (const note of notes) getScope(owner.get(note.id) ?? null).notes.push(note);
   for (const source of sources) getScope(owner.get(source.id) ?? null).sources.push(source);
+  for (const graph of graphs) getScope(owner.get(graph.id) ?? null).graphs.push(graph);
   for (const goal of goals) getScope(owner.get(goal.id) ?? null).goals.push(goal);
   for (const deck of flashcards) getScope(owner.get(deck.id) ?? null).flashcards.push(deck);
   for (const img of images) getScope(owner.get(img.id) ?? null).images.push(img);

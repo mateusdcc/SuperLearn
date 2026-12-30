@@ -1,3 +1,6 @@
+import { useLivePassageHtml } from "@/plugins/passages/useLivePassageHtml";
+import { parsePassageLink } from "@/plugins/passages/passageModel";
+import { openPassage } from "@/plugins/passages/passageNavigation";
 import React, { useRef, useState } from "react";
 import { Handle, Node, NodeProps, NodeResizer, Position } from "@xyflow/react";
 import {
@@ -53,6 +56,7 @@ export const ArchiveSpatialNode = React.memo(function ArchiveSpatialNode({
   selected,
 }: NodeProps<Node<ArchiveNodeData>>) {
   const { archive, visibleOutputs, inheritedOutputCount, totalItemCount } = data;
+  const previewHtml = useLivePassageHtml(archive.html);
   const [newOutputText, setNewOutputText] = useState("");
   const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -187,10 +191,13 @@ export const ArchiveSpatialNode = React.memo(function ArchiveSpatialNode({
           onClick={(e) => {
             const p = pointerDownRef.current;
             if (p && Math.hypot(e.clientX - p.x, e.clientY - p.y) > 5) return;
+          const passageElement = (e.target as HTMLElement | null)?.closest("[data-passage-link]");
+          const passage = parsePassageLink(passageElement?.getAttribute("data-passage-link") || "");
+          if (passage) { e.stopPropagation(); openPassage(passage); return; }
             data.onOpenEditor(archive.id);
           }}
           dangerouslySetInnerHTML={archive.plainText?.trim()
-            ? { __html: archive.html }
+            ? { __html: previewHtml }
             : { __html: '<p class="text-zinc-400">Add a summary</p>' }}
         />
 

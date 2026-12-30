@@ -1,3 +1,5 @@
+import { discoverResearchArticles, isSourceRequest } from "@/services/aiResearch";
+import { prepareAiNoteMath } from "@/lib/aiMathMarkdown";
 import { getVisibleCardIdSet } from "@/lib/archiveUtils";
 import { readNoteTasks } from "@/lib/noteSubgoals";
 import { openPdfDocument } from "@/lib/pdfAssets";
@@ -6,6 +8,8 @@ import { escapeHtml } from "@/lib/utils";
 import { resolveActiveCliProvider, runSharedAiPrompt } from "@/services/cliProvider";
 import { useInvestigationStore } from "@/store/useInvestigationStore";
 import type {
+  AppSettings,
+  ClippedArticle,
   CardColor,
   CaseDefinition,
   CaseSessionState,
@@ -42,6 +46,7 @@ export interface OpenedCanvasDigest {
 }
 
 export type AiCanvasCommandAction =
+  | { type: "add_sources"; articles: ClippedArticle[] }
   | {
       type: "create_flashcard_deck";
       title: string;
@@ -77,7 +82,7 @@ export interface AiCanvasCommandPlan {
 
 export interface AppliedCanvasCommandItem {
   id: string;
-  kind: "flashcard" | "note" | "goal" | "subgoal";
+  kind: "flashcard" | "note" | "goal" | "subgoal" | "source";
   title: string;
   detail: string;
 }
@@ -756,6 +761,7 @@ export async function runAiCanvasCommand(options: {
   cliProviders: CliProviderInfo[];
   cliSettings: CliSettings;
   onProgress?: (message: string) => void;
+  appSettings?: AppSettings;
 }): Promise<{ plan: AiCanvasCommandPlan; digest: OpenedCanvasDigest }> {
   const {
     instruction,
@@ -766,7 +772,18 @@ export async function runAiCanvasCommand(options: {
     cliProviders,
     cliSettings,
     onProgress,
+    appSettings = useInvestigationStore.getState().appSettings,
   } = options;
+
+  if (isSourceRequest(instruction)) {
+    const articles = await discoverResearchArticles(instruction, appSettings, /\b(?:papers|scholarly articles)\b/i.test(instruction), onProgress);
+    const digest = await buildOpenedCanvasDigest(caseDef, session, sessions, activeArchiveId, false);
+    return { digest, plan: {
+      summary: `Found ${articles.length} external reading sources.`,
+      engineLabel: "Research providers", usedExternalAi: false,
+      actions: [{ type: "add_sources", articles }],
+    }};
+  }
 
   onProgress?.("Reading cards on the opened canvas…");
   const digest = await buildOpenedCanvasDigest(
@@ -809,6 +826,11 @@ export async function runAiCanvasCommand(options: {
       "sourceIds": ["existing-card-id"]
     },
     {
+      "type": "search_sources",
+      "query": "Concise external research topic",
+      "papersOnly": false
+    },
+    {
       "type": "add_subgoals",
       "items": [{ "title": "Subgoal title", "description": "Optional context", "answer": "Optional answer" }]
     }
@@ -817,6 +839,8 @@ export async function runAiCanvasCommand(options: {
       "Rules:",
       "- Ground every flashcard, note, and checklist item in the supplied canvas cards whenever relevant.",
       "- Only include actions that directly fulfill the user's request.",
+      "- For requests to find or append external reading material, emit search_sources with a concise search query, not guessed URLs. The app will retrieve real sources.",
+      "- In notes, use LaTeX equations with single dollars for inline math and double dollars on their own lines for display math.",
       "- When asked for a flashcard stack/deck, emit a single `create_flashcard_deck` with comprehensive, accurate front/back pairs covering every relevant item on the canvas.",
       "- Reference real `id` values from the supplied cards in `sourceIds` when applicable.",
     ].join("\n");
@@ -837,6 +861,16 @@ export async function runAiCanvasCommand(options: {
         const parsed = extractJsonObject(response.output);
         if (parsed) {
           const actions = normalizeExternalActions(parsed);
+          const searches = Array.isArray(parsed.actions) ? parsed.actions.filter((action) =>
+            action && typeof action === "object" && action.type === "search_sources" && typeof action.query === "string"
+          ).slice(0, 2) : [];
+          if (searches.length) {
+            // Retrieve before applying; the model never supplies source URLs.
+            const batches = await Promise.all(searches.map((search) =>
+              discoverResearchArticles(search.query, appSettings, search.papersOnly === true, onProgress)));
+            const articles = [...new Map(batches.flat().map((article) => [article.url, article])).values()].slice(0, 12);
+            actions.push({ type: "add_sources", articles });
+          }
           const summary =
             typeof parsed.summary === "string" && parsed.summary.trim()
               ? parsed.summary.trim()
@@ -845,7 +879,7 @@ export async function runAiCanvasCommand(options: {
             return {
               digest,
               plan: {
-                summary,
+                summary: searches.length ? `Found external sources for your request. ${summary}` : summary,
                 engineLabel: activeProvider.label,
                 usedExternalAi: true,
                 actions,
@@ -854,7 +888,8 @@ export async function runAiCanvasCommand(options: {
           }
         }
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && /No external sources found|Enter a research topic/.test(error.message)) throw error;
       // Fall back gracefully to Built-in Canvas AI
     }
   }
@@ -951,7 +986,12 @@ export function applyAiCanvasCommandPlan(
   );
 
   for (const action of plan.actions) {
-    if (action.type === "create_flashcard_deck") {
+    if (action.type === "add_sources") {
+      const sources = store.appendResearchArticles(action.articles, nextPos());
+      for (const source of sources) {
+        created.push({ id: source.id, kind: "source", title: source.title, detail: source.domain });
+      }
+    } else if (action.type === "create_flashcard_deck") {
       const pos = nextPos();
       const deck = store.createFlashcardDeck(
         action.title,
@@ -978,8 +1018,9 @@ export function applyAiCanvasCommandPlan(
         ...pos,
         color: action.color || "sage",
       });
-      const html = simpleMarkdownToNoteHtml(action.markdown);
-      useInvestigationStore.getState().updateFieldNote(note.id, { html });
+      const { markdown, hasMath } = prepareAiNoteMath(action.markdown);
+      const html = simpleMarkdownToNoteHtml(markdown);
+      useInvestigationStore.getState().updateFieldNote(note.id, { html, ...(hasMath ? { mathRenderer: "LaTeX" } : {}) });
       if (action.asSubgoalAggregator) {
         useInvestigationStore
           .getState()

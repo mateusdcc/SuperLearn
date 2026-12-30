@@ -24,6 +24,9 @@ import type {
   FolderMetadata,
   GoalChecklistItem,
   GoalNodeModel,
+  GraphNodeModel,
+  FunctionNodeModel,
+  GraphDataRow,
   HighlightColor,
   HotkeyActionId,
   NoteAggregatorAttachment,
@@ -42,7 +45,7 @@ import type {
 import type { VaultLoadResult } from "@/kernel/platform";
 
 export interface SelectedInspectorItem {
-  type: "note" | "source" | "archive" | "folder" | "image" | "pdf";
+  type: "note" | "source" | "archive" | "folder" | "image" | "pdf" | "graph";
   id: string;
 }
 
@@ -51,6 +54,8 @@ export interface HistorySnapshot {
   sources: EvidenceSource[];
   notes: FieldNote[];
   goals: GoalNodeModel[];
+  graphs: GraphNodeModel[];
+  functions?: FunctionNodeModel[];
   flashcards: FlashcardDeckNodeModel[];
   images: CanvasImageModel[];
   pdfs: PdfNodeModel[];
@@ -96,6 +101,7 @@ export interface VaultSlice {
       | "note"
       | "source"
       | "goal"
+      | "graph"
       | "flashcard"
       | "image"
       | "pdf"
@@ -140,7 +146,7 @@ export interface UiSlice {
   commandOpen: boolean;
   quickSwitcherOpen: boolean;
   settingsOpen: boolean;
-  settingsDestination?: "ai" | "search";
+  settingsDestination?: "ai" | "search" | "editor" | "discord";
   aiOrganizeOpen: boolean;
   aiCanvasCommandOpen: boolean;
   cliSettingsOpen: boolean;
@@ -171,7 +177,7 @@ export interface UiSlice {
   setConnectFromCardId: (id: string | null) => void;
   setCommandOpen: (open: boolean) => void;
   setQuickSwitcherOpen: (open: boolean) => void;
-  setSettingsOpen: (open: boolean, destination?: "ai" | "search") => void;
+  setSettingsOpen: (open: boolean, destination?: "ai" | "search" | "editor" | "discord") => void;
   setAiOrganizeOpen: (open: boolean) => void;
   setAiCanvasCommandOpen: (open: boolean) => void;
   setCliSettingsOpen: (open: boolean) => void;
@@ -232,8 +238,10 @@ export interface SourcesSlice {
       contextIds: string[];
       main: string;
       children: { title: string; markdown: string }[];
+      researchArticles?: ClippedArticle[];
     }
   ) => void;
+  appendResearchArticles: (articles: ClippedArticle[], pos: { x: number; y: number }) => EvidenceSource[];
   cycleChatResult: (
     sourceId: string,
     deltaOrIndex: number,
@@ -271,7 +279,10 @@ export interface SourcesSlice {
   addSourceHighlight: (
     sourceId: string,
     text: string,
-    color?: HighlightColor
+    color?: HighlightColor,
+    occurrence?: number,
+    stackEntryId?: string,
+    recordHistory?: boolean
   ) => SourceHighlight | null;
   removeSourceHighlight: (sourceId: string, highlightId: string) => void;
   removeSource: (sourceId: string) => void;
@@ -304,7 +315,8 @@ export interface NotesSlice {
   extractQuoteToNote: (
     sourceCardId: string,
     quoteText: string,
-    seeLater?: boolean
+    seeLater?: boolean,
+    anchor?: { highlightId?: string; occurrence?: number; stackEntryId?: string }
   ) => FieldNote;
   configureSubgoalAggregator: (
     noteId: string,
@@ -321,7 +333,7 @@ export interface NotesSlice {
     patch: Partial<
       Pick<
         FieldNote,
-        "title" | "html" | "tags" | "color" | "linkedSubgoalId" | "citedSourceIds"
+        "title" | "html" | "tags" | "color" | "linkedSubgoalId" | "citedSourceIds" | "mathRenderer"
       >
     >
   ) => void;
@@ -329,7 +341,14 @@ export interface NotesSlice {
   duplicateFieldNote: (noteId: string) => FieldNote | null;
 }
 
+export interface FunctionsSlice {
+  createSplitFunction: (pos: { x: number; y: number }, kind?: FunctionNodeModel["kind"]) => FunctionNodeModel;
+  updateSplitFunction: (id: string, patch: Partial<Pick<FunctionNodeModel, "rule" | "chunkSize" | "customRanges" | "selectedPartKey">>) => void;
+  runSplitFunction: (id: string, input: import("@/plugins/functions/splitRules").SplitInput, parts: import("@/plugins/functions/splitRules").SplitPart[]) => ArchiveNodeModel | PdfNodeModel | EvidenceSource | FieldNote | null;
+}
+
 export interface MediaSlice {
+  setNodeBookmarked: (caseId: string, nodeId: string, bookmarked: boolean) => boolean;
   createImageNode: (
     title: string,
     src: string,
@@ -378,6 +397,7 @@ export interface MediaSlice {
       x?: number;
       y?: number;
       alias?: string;
+      bookmark?: boolean;
     }
   ) => SymlinkNodeModel | null;
   updateSymlinkNode: (
@@ -426,8 +446,16 @@ export interface PdfSlice {
     pdfId: string,
     page: number,
     text: string,
-    color?: HighlightColor
+    anchor?: { highlightId?: string; rects?: PdfHighlight["rects"]; offset?: number; length?: number }
   ) => FieldNote | null;
+}
+
+export interface GraphNodesSlice {
+  createGraphNode: (position?: { x: number; y: number }) => GraphNodeModel;
+  updateGraphNode: (id: string, patch: Partial<Omit<GraphNodeModel, "id" | "rows">>, undo?: boolean) => void;
+  addGraphRow: (id: string) => void;
+  updateGraphRow: (id: string, rowId: string, patch: Partial<Omit<GraphDataRow, "id">>) => void;
+  removeGraphRow: (id: string, rowId: string) => void;
 }
 
 export interface GoalsSlice {
@@ -488,7 +516,7 @@ export interface ArchivesSlice {
   addCardToStack: (stackId: string, cardId: string) => boolean;
   removeCardFromStack: (stackId: string, cardId: string) => void;
   setStackOutputHidden: (cardId: string, hidden: boolean) => void;
-  toggleSourceSection: (sourceId: string) => void;
+  toggleSourceSection: (sourceId: string, recordHistory?: boolean) => void;
   collapseSelectionIntoArchive: (
     cardIds: string[],
     title?: string
@@ -577,8 +605,10 @@ export type InvestigationStore = VaultSlice &
   SourcesSlice &
   NotesSlice &
   MediaSlice &
+  FunctionsSlice &
   PdfSlice &
   GoalsSlice &
+  GraphNodesSlice &
   FlashcardsSlice &
   ArchivesSlice &
   GraphSlice &

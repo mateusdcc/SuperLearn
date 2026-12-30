@@ -1,8 +1,12 @@
+import { passageEntries, parsePassageLink } from "@/plugins/passages/passageModel";
+import { openPassage } from "@/plugins/passages/passageNavigation";
+import type { PassageReference } from "@/types/passages";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArrowRight,
   Compass,
+  ChartColumn,
   FileText,
   Folder,
   Globe,
@@ -39,9 +43,10 @@ interface SwitcherItem {
   archiveId: string | null;
   archiveTitle?: string;
   nodeId?: string;
-  inspectorType?: "note" | "source" | "pdf" | "image" | "archive" | "folder";
+  inspectorType?: "note" | "source" | "pdf" | "image" | "archive" | "folder" | "graph";
   pdfPage?: number;
   isHighlightMatch?: boolean;
+  passage?: PassageReference;
 }
 
 const CATEGORY_TABS: { id: SwitcherCategory; label: string }[] = [
@@ -183,24 +188,6 @@ function QuickSwitcherBody() {
           pdfPage: pdf.currentPage || 1,
         });
 
-        for (const hl of pdf.highlights || []) {
-          list.push({
-            id: `pdfhl:${c.id}:${pdf.id}:${hl.id}`,
-            category: "pdf",
-            kindLabel: `PDF Highlight · p.${hl.page}`,
-            title: `${pdf.title} (p. ${hl.page})`,
-            snippet: hl.text,
-            searchBlob: `${hl.text} ${pdf.title} page ${hl.page} ${c.title}`.toLowerCase(),
-            caseId: c.id,
-            caseTitle: c.title,
-            archiveId: owner ? owner.id : null,
-            archiveTitle: owner?.title,
-            nodeId: pdf.id,
-            inspectorType: "pdf",
-            pdfPage: hl.page,
-            isHighlightMatch: true,
-          });
-        }
       }
 
       // 4. Notes
@@ -240,6 +227,23 @@ function QuickSwitcherBody() {
           archiveTitle: owner?.title,
           nodeId: src.id,
           inspectorType: "source",
+        });
+      }
+
+      for (const graph of sess.graphs || []) {
+        const owner = ownerArchiveFor(graph.id);
+        const content = graph.rows.filter((row) => row.label || row.value).map((row) => `${row.label}: ${row.value}`).join(" · ");
+        list.push({
+          id: `graph:${c.id}:${graph.id}`,
+          category: "other",
+          kindLabel: "Stats",
+          title: graph.title,
+          snippet: content,
+          searchBlob: `${graph.title} ${content} ${graph.chartType} ${c.title}`.toLowerCase(),
+          caseId: c.id, caseTitle: c.title,
+          archiveId: owner?.id ?? null, archiveTitle: owner?.title,
+          nodeId: graph.id,
+          inspectorType: "graph",
         });
       }
 
@@ -301,6 +305,19 @@ function QuickSwitcherBody() {
       }
     }
 
+    for (const entry of passageEntries(cases, sessions, true)) {
+      const { ref } = entry;
+      list.push({
+        id: `passage:${ref.cardId}:${ref.anchorId}`,
+        category: ref.kind,
+        kindLabel: ref.type === "block" ? "Paragraph" : ref.kind === "pdf" ? `PDF Highlight · p.${ref.page}` : "Highlight",
+        title: entry.title,
+        snippet: entry.text,
+        searchBlob: `${entry.text} ${entry.title} ${entry.caseTitle}`.toLowerCase(),
+        caseId: entry.caseId, caseTitle: entry.caseTitle, archiveId: entry.archiveId,
+        nodeId: ref.cardId, isHighlightMatch: true, passage: ref,
+      });
+    }
     return list;
   }, [cases, sessions]);
 
@@ -342,7 +359,7 @@ function QuickSwitcherBody() {
       else score += 30;
       if (item.category === "canvas") score += 25;
       if (item.caseId === activeCaseId) score += 15;
-      if (item.isHighlightMatch) score += 10;
+      if (item.isHighlightMatch) score += 36;
       scored.push({ item, score });
     }
     scored.sort((a, b) => b.score - a.score);
@@ -355,6 +372,7 @@ function QuickSwitcherBody() {
 
   const jumpToItem = (item: SwitcherItem) => {
     setOpen(false);
+    if (item.passage) { openPassage(item.passage); return; }
     const targetArchiveId =
       item.category === "archive" ? item.archiveId : item.archiveId;
 
@@ -410,6 +428,8 @@ function QuickSwitcherBody() {
       setCategory(next);
     } else if (e.key === "Enter") {
       e.preventDefault();
+      const link = parsePassageLink(query.trim().replace(/^!/, ""));
+      if (link) { setOpen(false); openPassage(link); return; }
       if (filtered[activeIdx]) {
         jumpToItem(filtered[activeIdx]);
       }
@@ -435,6 +455,7 @@ function QuickSwitcherBody() {
         if (item.kindLabel.startsWith("Flashcards")) {
           return <Layers className="h-3.5 w-3.5 shrink-0 text-violet-600" />;
         }
+        if (item.kindLabel === "Stats") return <ChartColumn className="h-3.5 w-3.5 shrink-0 text-indigo-600" />;
         if (item.kindLabel === "Image") {
           return <ImageIcon className="h-3.5 w-3.5 shrink-0 text-emerald-600" />;
         }

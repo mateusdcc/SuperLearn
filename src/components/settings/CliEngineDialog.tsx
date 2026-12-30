@@ -1,3 +1,4 @@
+import { AiModelControl, AiReasoningControl } from "./AiProviderControls";
 import { useState } from "react";
 import {
   Check,
@@ -8,7 +9,7 @@ import {
 import { toast } from "sonner";
 import { useInvestigationStore } from "@/store/useInvestigationStore";
 import { detectCliProviders, runCliPrompt } from "@/services/tauriBridge";
-import { resolveActiveCliProvider, runSharedAiPrompt } from "@/services/cliProvider";
+import { getSelectedReasoningEffort, resolveActiveCliProvider, runSharedAiPrompt } from "@/services/cliProvider";
 import { DEFAULT_AI_ENDPOINT } from "@/lib/chatSettings";
 import {
   Dialog,
@@ -22,10 +23,6 @@ import { Badge } from "@/components/ui/badge";
 import {
   ScrollArea,
   Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
   TextInput,
 } from "@/components/ui/primitives";
 import { cn } from "@/lib/utils";
@@ -49,17 +46,6 @@ function CliEngineDialogBody() {
   const [testResult, setTestResult] = useState<string | null>(null);
 
   const active = resolveActiveCliProvider(providers, cliSettings);
-  const activeProviderInfo =
-    cliSettings.mode === "endpoint"
-      ? undefined
-      : providers.find((p) => p.id === active.providerId) ||
-        providers.find((p) => p.id === cliSettings.mode) ||
-        providers.find((p) => p.available);
-  const detectedModels = activeProviderInfo?.models || [];
-  const isCustomModel =
-    Boolean(cliSettings.modelOverride) &&
-    !detectedModels.includes(cliSettings.modelOverride);
-
   const handleRescan = async () => {
     setScanning(true);
     try {
@@ -89,6 +75,7 @@ function CliEngineDialogBody() {
               provider_id: providerId,
               prompt: "Reply with exactly: OK",
               model: cliSettings.modelOverride || undefined,
+              reasoning_effort: getSelectedReasoningEffort(providers, { ...cliSettings, mode: providerId }),
               custom_command: cliSettings.customCommand || undefined,
               timeout_secs: 45,
             });
@@ -305,7 +292,7 @@ function CliEngineDialogBody() {
                     </div>
 
                     {p.models.length > 0 && (
-                      <div className="mt-2 flex flex-wrap gap-1">
+                      <div className="mt-2 flex max-h-28 flex-wrap gap-1 overflow-y-auto">
                         {p.models.map((m) => (
                           <button
                             key={m}
@@ -339,71 +326,12 @@ function CliEngineDialogBody() {
             {/* Detected Model Selector & Optional Overrides */}
             <div className="grid grid-cols-2 gap-2 pt-1">
               <div className="space-y-1">
-                <label className="text-[11px] text-muted-foreground">
-                  Model ({detectedModels.length} detected)
-                </label>
-                {detectedModels.length > 0 ? (
-                  <div className="space-y-1.5">
-                    <Select
-                      value={
-                        !cliSettings.modelOverride
-                          ? "__default__"
-                          : isCustomModel
-                          ? "__custom__"
-                          : cliSettings.modelOverride
-                      }
-                      onValueChange={(v) => {
-                        if (v === "__default__") {
-                          updateCliSettings({ modelOverride: "" });
-                        } else if (v === "__custom__") {
-                          updateCliSettings({
-                            modelOverride: cliSettings.modelOverride || "custom-model",
-                          });
-                        } else {
-                          updateCliSettings({ modelOverride: v });
-                        }
-                      }}
-                    >
-                      <SelectTrigger aria-label="Select CLI model" className="h-8 text-xs">
-                        <SelectValue placeholder="Provider default" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="__default__">
-                          Provider default
-                        </SelectItem>
-                        {detectedModels.map((m) => (
-                          <SelectItem key={m} value={m}>
-                            {m}
-                          </SelectItem>
-                        ))}
-                        <SelectItem value="__custom__">
-                          Custom model…
-                        </SelectItem>
-                      </SelectContent>
-                    </Select>
-                    {isCustomModel && (
-                      <TextInput
-                        value={cliSettings.modelOverride}
-                        onChange={(e) =>
-                          updateCliSettings({ modelOverride: e.target.value })
-                        }
-                        placeholder="Enter custom model name"
-                      />
-                    )}
-                  </div>
-                ) : (
-                  <TextInput
-                    value={cliSettings.modelOverride}
-                    onChange={(e) =>
-                      updateCliSettings({ modelOverride: e.target.value })
-                    }
-                    placeholder={
-                      cliSettings.mode === "endpoint"
-                        ? "Auto-detect from endpoint"
-                        : "Default"
-                    }
-                  />
-                )}
+                <p className="text-[11px] text-muted-foreground">Model</p>
+                <AiModelControl settings={cliSettings} providers={providers} update={updateCliSettings} />
+              </div>
+              <div className="space-y-1">
+                <p className="text-[11px] text-muted-foreground">Reasoning level</p>
+                <AiReasoningControl settings={cliSettings} providers={providers} update={updateCliSettings} />
               </div>
               <div className="space-y-1">
                 <label className="text-[11px] text-muted-foreground">

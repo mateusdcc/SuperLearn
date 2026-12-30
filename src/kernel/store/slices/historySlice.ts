@@ -30,6 +30,8 @@ export const createHistorySlice: StoreSliceCreator<HistorySlice> = (
       sources: prevSnap.sources,
       notes: prevSnap.notes,
       goals: prevSnap.goals,
+      graphs: prevSnap.graphs || [],
+      functions: prevSnap.functions || [],
       flashcards: prevSnap.flashcards,
       images: prevSnap.images,
       pdfs: prevSnap.pdfs || [],
@@ -50,6 +52,7 @@ export const createHistorySlice: StoreSliceCreator<HistorySlice> = (
     const staleArchive =
       sel?.type === "archive" &&
       !prevSnap.archives.some((a) => a.id === sel.id);
+    const staleGraph = sel?.type === "graph" && !(prevSnap.graphs || []).some(g => g.id === sel.id);
     const curArch = get().activeArchiveId;
     const staleActiveArch =
       curArch && !prevSnap.archives.some((a) => a.id === curArch);
@@ -57,12 +60,13 @@ export const createHistorySlice: StoreSliceCreator<HistorySlice> = (
       staleNote ||
       staleSource ||
       staleArchive ||
+      staleGraph ||
       staleActiveArch ||
       get().connectFromCardId
     ) {
       set({
         selectedItem:
-          staleNote || staleSource || staleArchive ? null : sel,
+          staleNote || staleSource || staleArchive || staleGraph ? null : sel,
         activeArchiveId: staleActiveArch ? null : curArch,
         connectFromCardId: null,
       });
@@ -87,6 +91,8 @@ export const createHistorySlice: StoreSliceCreator<HistorySlice> = (
       sources: nextSnap.sources,
       notes: nextSnap.notes,
       goals: nextSnap.goals,
+      graphs: nextSnap.graphs || [],
+      functions: nextSnap.functions || [],
       flashcards: nextSnap.flashcards,
       images: nextSnap.images,
       pdfs: nextSnap.pdfs || [],
@@ -106,6 +112,7 @@ export const createHistorySlice: StoreSliceCreator<HistorySlice> = (
     const staleArchive =
       sel?.type === "archive" &&
       !nextSnap.archives.some((a) => a.id === sel.id);
+    const staleGraph = sel?.type === "graph" && !(nextSnap.graphs || []).some(g => g.id === sel.id);
     const curArch = get().activeArchiveId;
     const staleActiveArch =
       curArch && !nextSnap.archives.some((a) => a.id === curArch);
@@ -113,12 +120,13 @@ export const createHistorySlice: StoreSliceCreator<HistorySlice> = (
       staleNote ||
       staleSource ||
       staleArchive ||
+      staleGraph ||
       staleActiveArch ||
       get().connectFromCardId
     ) {
       set({
         selectedItem:
-          staleNote || staleSource || staleArchive ? null : sel,
+          staleNote || staleSource || staleArchive || staleGraph ? null : sel,
         activeArchiveId: staleActiveArch ? null : curArch,
         connectFromCardId: null,
       });

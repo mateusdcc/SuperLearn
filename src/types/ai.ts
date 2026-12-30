@@ -8,13 +8,33 @@ export interface CliProviderInfo {
   available: boolean;
   version: string | null;
   models: string[];
+  model_reasoning?: Record<string, string[]>;
+  default_model?: string;
   description: string;
   invocation_hint: string;
+}
+
+export const REASONING_LEVELS = {
+  none: "Off",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra high",
+  max: "Max",
+  ultra: "Ultra",
+  persistent: "Persistent",
+  enabled: "On",
+} as const;
+export type ReasoningEffort = keyof typeof REASONING_LEVELS;
+export function isReasoningEffort(value: unknown): value is ReasoningEffort {
+  return typeof value === "string" && Object.prototype.hasOwnProperty.call(REASONING_LEVELS, value);
 }
 
 export interface CliSettings {
   mode: "auto" | "offline" | "custom" | "endpoint" | string;
   modelOverride: string;
+  reasoningEffort?: ReasoningEffort;
   customCommand: string;
   endpoint?: string;
   apiKeyEnv?: string;
@@ -97,3 +117,8 @@ export interface AiOrganizeApplyResult {
   archivesCreated: number;
   repositionedCards: number;
 }
+export interface AiPromptImage {
+  label: string;
+  dataUrl: string;
+}
+

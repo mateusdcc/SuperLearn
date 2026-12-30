@@ -6,6 +6,7 @@ import {
   Keyboard,
   LayoutGrid,
   ListChecks,
+  MessageCircle,
   Orbit,
   SlidersHorizontal,
   Sparkles,
@@ -21,6 +22,7 @@ import type { CommandActionId } from "@/lib/commandActions";
 
 export type SettingsSectionId =
   | "general"
+  | "discord"
   | "search"
   | "editor"
   | "canvas"
@@ -37,6 +39,11 @@ export const SECTION_META: Record<
     navLabel: "General",
     title: "General & Interface",
     subtitle: "Tune overall density, defaults, and visual calm.",
+  },
+  discord: {
+    navLabel: "Discord",
+    title: "Discord Rich Presence",
+    subtitle: "Manage the activity SuperLearn shares through the Discord desktop client.",
   },
   search: {
     navLabel: "Search",
@@ -96,6 +103,11 @@ export const NAV_GROUPS: {
         id: "general",
         label: "General",
         icon: <SlidersHorizontal className="h-3.5 w-3.5" />,
+      },
+      {
+        id: "discord",
+        label: "Discord",
+        icon: <MessageCircle className="h-3.5 w-3.5" />,
       },
       {
         id: "search",

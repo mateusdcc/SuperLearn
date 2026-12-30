@@ -1,3 +1,5 @@
+import { ensurePassageAnchors } from "@/lib/passageAnchors";
+import { passageReferenceHtml } from "@/plugins/passages/passageModel";
 import { SUBGOALS_AGGREGATOR_KIND, getNoteAggregators, resolveCanvasByUid } from "@/lib/aggregators";
 import { toggleTaskInNote } from "@/lib/noteSubgoals";
 import { readSourceView, renderCitedPassage } from "@/lib/sourceViews";
@@ -30,7 +32,7 @@ export const createNotesSlice: StoreSliceCreator<NotesSlice> = (
     const note: FieldNote = {
       id: uid("note"),
       title: title || `Note ${num}`,
-      html: `<p>Write your synthesis and key takeaways here...</p>`,
+      html: ensurePassageAnchors(`<p>Write your synthesis and key takeaways here...</p>`),
       plainText: "Write your synthesis and key takeaways here...",
       tags: [],
       color: noteColor,
@@ -126,8 +128,7 @@ export const createNotesSlice: StoreSliceCreator<NotesSlice> = (
     return note;
   },
 
-  extractQuoteToNote: (sourceCardId, quoteText, seeLater) => {
-    pushCheckpointInternal(seeLater ? "save quote for later" : "extract quote");
+  extractQuoteToNote: (sourceCardId, quoteText, seeLater, anchor) => {
     const session = get().getActiveSession();
     const src = session.sources.find((s) => s.id === sourceCardId);
     const parentRect = getAbsolutePos(
@@ -145,6 +146,14 @@ export const createNotesSlice: StoreSliceCreator<NotesSlice> = (
     const safeQuoteHtml = seeLater
       ? renderCitedPassage(rawClean, src && readSourceView(src, original))
       : escapeHtml(rawClean);
+    pushCheckpointInternal(seeLater ? "save quote for later" : "extract quote");
+    const stackEntryId = anchor?.stackEntryId ?? src?.stackEntries?.[src.activeStackIndex ?? 0]?.id;
+    const highlight = src && (src.highlights?.find(h => h.id === anchor?.highlightId ||
+       (h.text === rawClean && (h.occurrence ?? 0) === (anchor?.occurrence ?? 0) &&
+        h.stackEntryId === stackEntryId && (h.fullArticle ?? false) === Boolean(src.sectionView?.showFull)))
+      || get().addSourceHighlight(src.id, rawClean, "yellow", anchor?.occurrence, stackEntryId, false));
+    const citation = src && highlight ? `<p data-passage-block="${uid("block")}">${passageReferenceHtml({ kind: "source", cardId: src.id, type: "highlight", anchorId: highlight.id, quote: highlight.text,
+      resultId: src.chat?.results?.[src.chat.activeResultIndex ?? src.chat.results.length - 1]?.id })}</p>` : "";
     const shortTitle =
       rawClean.length > 42 ? `${rawClean.slice(0, 39)}...` : rawClean;
 
@@ -152,8 +161,8 @@ export const createNotesSlice: StoreSliceCreator<NotesSlice> = (
       id: uid("note"),
       title: shortTitle || `Excerpt from ${src?.title || "Source"}`,
       html: seeLater
-        ? `<ul data-type="taskList"><li data-type="taskItem" data-checked="false"><p>Revisit passage from ${escapeHtml(src?.title || "source")}</p></li></ul><blockquote><p>${safeQuoteHtml}</p></blockquote>`
-        : `<blockquote><p><mark>${safeQuoteHtml}</mark></p></blockquote><p><strong>My synthesis:</strong> </p>`,
+        ? `<ul data-type="taskList"><li data-type="taskItem" data-checked="false"><p>Revisit passage from ${escapeHtml(src?.title || "source")}</p></li></ul><blockquote><p>${safeQuoteHtml}</p></blockquote>${citation}`
+        : `<blockquote><p><mark>${safeQuoteHtml}</mark></p></blockquote><p><strong>My synthesis:</strong> </p>${citation}`,
       subgoalAggregator: seeLater ? { collapsible: true } : undefined,
       aggregators: seeLater
         ? [{ kind: SUBGOALS_AGGREGATOR_KIND, options: { collapsible: true } }]
@@ -397,7 +406,7 @@ export const createNotesSlice: StoreSliceCreator<NotesSlice> = (
         cardLayouts: nextLayouts,
         notes: session.notes.map((n) => {
           if (n.id !== noteId) return n;
-          const nextHtml = patch.html ?? n.html;
+          const nextHtml = patch.html !== undefined ? ensurePassageAnchors(patch.html) : n.html;
           return {
             ...n,
             ...patch,

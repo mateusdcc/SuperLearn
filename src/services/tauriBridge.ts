@@ -8,6 +8,7 @@ import type {
   CliProviderInfo,
   ClippedArticle,
   LinkPreviewData,
+  PaperCitationsResponse,
   SearchResultItem,
   SentenceMatchItem,
 } from "@/types/investigation";
@@ -24,6 +25,7 @@ import {
   type VaultLoadResult,
   type VaultRegistry,
   type WebSearchOptions,
+  type WebSourceFilter,
 } from "@/kernel/platform";
 
 export type {
@@ -35,6 +37,7 @@ export type {
   VaultLoadResult,
   VaultRegistry,
   WebSearchOptions,
+  WebSourceFilter,
 };
 
 export { extractMatchingSentencesBrowser, extractWikiLangFromUrl, isTauriRuntime };
@@ -49,7 +52,7 @@ export function runCliPrompt(request: CliPromptRequest): Promise<CliPromptRespon
 
 export function searchWebSources(
   query: string,
-  sourceFilter: "all" | "wikipedia" | "arxiv" | "web" = "all",
+  sourceFilter: WebSourceFilter = "all",
   options?: WebSearchOptions
 ): Promise<SearchResultItem[]> {
   return getPlatform().search.searchWebSources(query, sourceFilter, options);
@@ -62,8 +65,25 @@ export function searchSentencesInContext(
   return getPlatform().search.searchSentencesInContext(query, options);
 }
 
-export function fetchUrlArticle(url: string): Promise<ClippedArticle> {
-  return getPlatform().search.fetchUrlArticle(url);
+export function fetchUrlArticle(
+  url: string,
+  options?: { useJinaReader?: boolean }
+): Promise<ClippedArticle> {
+  return getPlatform().search.fetchUrlArticle(url, options);
+}
+
+export function fetchRemotePdf(
+  url: string,
+  fallbackFileName?: string
+): Promise<File> {
+  return getPlatform().search.fetchRemotePdf(url, fallbackFileName);
+}
+
+export function fetchPaperCitations(
+  identifier: string,
+  limit = 10
+): Promise<PaperCitationsResponse> {
+  return getPlatform().search.fetchPaperCitations(identifier, limit);
 }
 
 export function getCachedLinkPreview(url: string): LinkPreviewData | null {

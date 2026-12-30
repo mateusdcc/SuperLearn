@@ -116,9 +116,9 @@ export interface PdfDocumentViewerProps {
   onAddHighlight: (
     pdfId: string,
     hl: Omit<PdfHighlight, "id" | "createdAt">
-  ) => void;
+  ) => PdfHighlight | null;
   onRemoveHighlight: (pdfId: string, highlightId: string) => void;
-  onExtractQuote: (pdfId: string, page: number, text: string) => void;
+  onExtractQuote: (pdfId: string, page: number, text: string, anchor?: { highlightId?: string; rects?: PdfHighlight["rects"] }) => void;
   onExtractImage: (
     pdfId: string,
     page: number,

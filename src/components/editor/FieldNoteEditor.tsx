@@ -1,12 +1,15 @@
+import { ensurePassageAnchors } from "@/lib/passageAnchors";
+import { runCommandAction } from "@/lib/commandActions";
+import { NoteMathLivePreview } from "./NoteMathLivePreview";
+import { NoteMathExtension, noteMathKey } from "@/plugins/notes/math/noteMathExtension";
+import { NoteTableExtension } from "@/plugins/notes/table/noteTableExtension";
+import { isMathRenderer, MATH_RENDERERS } from "@/types/noteMath";
+import { NoteMenus, useNoteMenus } from "./useNoteMenus";
 import { MarkdownChecklist } from "@/lib/tiptapMarkdownChecklist";
 import { VaultMentionExtension } from "@/lib/tiptapVaultMention";
 import {
   collectVaultMentionCandidates,
-  detectMentionTriggerInEditor,
-  filterVaultMentionCandidates,
   navigateToVaultMention,
-  type MentionTriggerMatch,
-  type VaultMentionCandidate,
 } from "@/lib/vaultMentions";
 import {
   SUBGOALS_AGGREGATOR_KIND,
@@ -22,7 +25,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useEditor, EditorContent, type Editor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Placeholder from "@tiptap/extension-placeholder";
-import Highlight from "@tiptap/extension-highlight";
+import { PassageBlocks, PassageHighlight, PassageLink, toggleNotePassageHighlight, useNotePassageLocator } from "@/plugins/passages/notePassages";
 import TaskList from "@tiptap/extension-task-list";
 import TaskItem from "@tiptap/extension-task-item";
 import {
@@ -51,7 +54,6 @@ import { CardColor, FieldNote } from "@/types/investigation";
 import { useInvestigationStore } from "@/store/useInvestigationStore";
 import { VaultImageExtension } from "@/lib/tiptapVaultImage";
 import { NodeHiddenMetadataRow } from "@/components/research/NodeHiddenMetadataRow";
-import { VaultMentionMenu } from "./VaultMentionMenu";
 import {
   extractImageFilesFromDataTransfer,
   ingestImageBlobToVault,
@@ -135,9 +137,6 @@ export function FieldNoteEditor({
   const [showInfo, setShowInfo] = useState(
     () => appSettings.showNoteInfoByDefault || noteAggregators.length > 0
   );
-  const [mentionState, setMentionState] = useState<MentionTriggerMatch | null>(null);
-  const [mentionIdx, setMentionIdx] = useState(0);
-
   const mentionCandidates = useMemo(
     () =>
       collectVaultMentionCandidates(
@@ -150,21 +149,9 @@ export function FieldNoteEditor({
     [cases, sessions, activeCaseId, activeArchiveId, note.id]
   );
 
-  const filteredMentions = useMemo(
-    () =>
-      mentionState
-        ? filterVaultMentionCandidates(mentionCandidates, mentionState.query, 12)
-        : [],
-    [mentionCandidates, mentionState]
-  );
-
-  const mentionStateRef = useRef(mentionState);
-  mentionStateRef.current = mentionState;
-  const filteredMentionsRef = useRef(filteredMentions);
-  filteredMentionsRef.current = filteredMentions;
-  const mentionIdxRef = useRef(mentionIdx);
-  mentionIdxRef.current = mentionIdx;
-  const insertMentionRef = useRef<(cand: VaultMentionCandidate) => void>(() => {});
+  const menus = useNoteMenus(mentionCandidates);
+  const mathRef = useRef({ settings: appSettings.noteMath, override: note.mathRenderer });
+  mathRef.current = { settings: appSettings.noteMath, override: note.mathRenderer };
   useEffect(() => {
     const openInfo = (event: Event) => {
       if ((event as CustomEvent<string>).detail === note.id) setShowInfo(true);
@@ -230,21 +217,13 @@ export function FieldNoteEditor({
   const vaultPathRef = useRef<string | null>(activeVaultPath);
   vaultPathRef.current = activeVaultPath;
 
-  const detectMentionTrigger = useCallback((ed: Editor) => {
-    const match = detectMentionTriggerInEditor(ed);
-    if (!match) {
-      setMentionState(null);
-      return;
-    }
-    setMentionState(match);
-    setMentionIdx(0);
-  }, []);
-
   const editor: Editor | null = useEditor(
     {
       extensions: [
         StarterKit,
-        Highlight,
+        PassageHighlight,
+        PassageBlocks,
+        PassageLink,
         TaskList,
         TaskItem.configure({
           nested: true,
@@ -253,41 +232,16 @@ export function FieldNoteEditor({
         MarkdownChecklist,
         VaultMentionExtension,
         VaultImageExtension,
+        NoteTableExtension.configure({ editorId: note.id }),
+        NoteMathExtension.configure({ readSettings: () => mathRef.current }),
         Placeholder.configure({
           placeholder:
-            "Write your synthesis, proofs, and counterexamples... Type @ to mention anything in your vault.",
+            "Write your synthesis, proofs, and counterexamples... Type @ to mention anything in your vault or / to insert a block.",
         }),
       ],
-      content: normalizeMarkdownChecklists(note.html),
+      content: normalizeMarkdownChecklists(ensurePassageAnchors(note.html)),
       editorProps: {
-        handleKeyDown: (_view, event) => {
-          const ms = mentionStateRef.current;
-          const list = filteredMentionsRef.current;
-          if (!ms) return false;
-          if (event.key === "Escape") {
-            event.preventDefault();
-            setMentionState(null);
-            return true;
-          }
-          if (list.length === 0) return false;
-          if (event.key === "ArrowDown") {
-            event.preventDefault();
-            setMentionIdx((i) => (i + 1) % list.length);
-            return true;
-          }
-          if (event.key === "ArrowUp") {
-            event.preventDefault();
-            setMentionIdx((i) => (i - 1 + list.length) % list.length);
-            return true;
-          }
-          if (event.key === "Enter" || event.key === "Tab") {
-            event.preventDefault();
-            const chosen = list[mentionIdxRef.current] || list[0];
-            if (chosen) insertMentionRef.current(chosen);
-            return true;
-          }
-          return false;
-        },
+        handleKeyDown: (_view, event) => menus.handleKey(editor, event),
         handlePaste: (_view, event): boolean => {
           const files = extractImageFilesFromDataTransfer(event.clipboardData);
           if (files.length === 0) {
@@ -332,12 +286,14 @@ export function FieldNoteEditor({
       },
       onUpdate: ({ editor: ed }) => {
         scheduleCommit({ html: ed.getHTML() });
-        detectMentionTrigger(ed);
+        menus.detect(ed);
       },
+      onFocus: ({ editor: ed }) => menus.detect(ed),
       onSelectionUpdate: ({ editor: ed }) => {
-        detectMentionTrigger(ed);
+        menus.detect(ed);
       },
       onBlur: () => {
+        menus.close();
         flushPendingChanges();
         const text = editor?.getText() || "";
         setWordCount(text.split(/\s+/).filter(Boolean).length);
@@ -346,34 +302,13 @@ export function FieldNoteEditor({
     []
   );
 
-  const insertMention = useCallback(
-    (cand: VaultMentionCandidate) => {
-      if (!editor) return;
-      const ms = mentionStateRef.current;
-      const chain = editor.chain().focus();
-      if (ms) {
-        chain.deleteRange({ from: ms.from, to: ms.to });
-      }
-      chain
-        .insertContent([
-          {
-            type: "vaultMention",
-            attrs: {
-              id: cand.id,
-              label: cand.title,
-              kind: cand.kind,
-              caseId: cand.caseId,
-            },
-          },
-          { type: "text", text: " " },
-        ])
-        .run();
-      setMentionState(null);
-      flushPendingChanges();
-    },
-    [editor, flushPendingChanges]
-  );
-  insertMentionRef.current = insertMention;
+  useNotePassageLocator(editor, note.id);
+  useEffect(() => {
+    if (editor) return menus.register(note.id, editor);
+  }, [editor, note.id]);
+  useEffect(() => {
+    if (editor && !editor.isDestroyed) editor.view.dispatch(editor.state.tr.setMeta(noteMathKey, { refresh: true }));
+  }, [editor, appSettings.noteMath, note.mathRenderer]);
 
   const handleMentionClickInEditor = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = (e.target as HTMLElement | null)?.closest(
@@ -393,7 +328,7 @@ export function FieldNoteEditor({
 
   useEffect(() => {
     if (!editor || pendingPatchRef.current?.html) return;
-    const normalized = normalizeMarkdownChecklists(note.html);
+    const normalized = normalizeMarkdownChecklists(ensurePassageAnchors(note.html));
     if (editor.getHTML() !== normalized) {
       editor.commands.setContent(normalized, { emitUpdate: false });
     }
@@ -626,7 +561,7 @@ export function FieldNoteEditor({
             </ToolIcon>
             <ToolIcon
               active={editor.isActive("highlight")}
-              onClick={() => editor.chain().focus().toggleHighlight().run()}
+              onClick={() => toggleNotePassageHighlight(editor)}
               title="Highlight"
             >
               <Highlighter className="h-3.5 w-3.5" />
@@ -690,16 +625,8 @@ export function FieldNoteEditor({
           </div>
         )}
 
-        {mentionState && (
-          <VaultMentionMenu
-            query={mentionState.query}
-            candidates={filteredMentions}
-            activeIdx={mentionIdx}
-            onHoverIdx={setMentionIdx}
-            onSelect={insertMention}
-            testId="note-vault-mention-menu"
-          />
-        )}
+        <NoteMenus editor={editor} menus={menus} mentionTestId="note-vault-mention-menu" />
+        <NoteMathLivePreview editor={editor} settings={appSettings.noteMath} override={note.mathRenderer} menuOpen={Boolean(menus.trigger)} />
 
         <input
           ref={imageInputRef}
@@ -714,6 +641,14 @@ export function FieldNoteEditor({
           <ContextMenuTrigger asChild>
             <div
               onClick={handleMentionClickInEditor}
+              onContextMenu={event => {
+                if (!editor) return;
+                const position = editor.view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos;
+                const { from, to } = editor.state.selection;
+                if (position !== undefined && (from === to || position < from || position > to)) {
+                  editor.commands.setTextSelection(position);
+                }
+              }}
               className={cn("tiptap-editor min-h-[220px]", editorFontClass)}
               style={{
                 fontSize: `${appSettings.editorFontSize}px`,
@@ -724,8 +659,11 @@ export function FieldNoteEditor({
             </div>
           </ContextMenuTrigger>
           <ContextMenuContent>
+            <ContextMenuItem onSelect={() => runCommandAction("noteCopyBlockLink")}>Copy paragraph link</ContextMenuItem>
+            <ContextMenuItem onSelect={() => runCommandAction("noteCopyBlockEmbed")}>Copy paragraph embed</ContextMenuItem>
+            <ContextMenuItem onSelect={() => runCommandAction("noteCopyHighlightLink")}>Copy highlight link</ContextMenuItem>
             <ContextMenuItem
-              onSelect={() => editor?.chain().focus().toggleHighlight().run()}
+              onSelect={() => editor && toggleNotePassageHighlight(editor)}
             >
               <Highlighter className="h-3.5 w-3.5 text-amber-600" />
               Highlight selection
@@ -776,6 +714,19 @@ export function FieldNoteEditor({
 
             <div className="space-y-3 text-xs">
               <NodeHiddenMetadataRow nodeId={note.id} />
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor={`note-math-renderer-${note.id}`} className="font-medium">Math Renderer</label>
+                <Select value={isMathRenderer(note.mathRenderer) ? note.mathRenderer : "default"} onValueChange={(value) => {
+                  flushPendingChanges();
+                  updateFieldNote(note.id, { mathRenderer: isMathRenderer(value) ? value : undefined });
+                }}>
+                  <SelectTrigger id={`note-math-renderer-${note.id}`} className="h-8 w-36 text-xs"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="default">Default ({appSettings.noteMath.renderer})</SelectItem>
+                    {MATH_RENDERERS.map((renderer) => <SelectItem value={renderer} key={renderer}>{renderer}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
               <label className="flex items-center gap-2">
                 <input type="checkbox" checked={session.cardLayouts[note.id]?.hideStackOutput ?? false}
                   onChange={(event) => useInvestigationStore.getState().setStackOutputHidden(note.id, event.target.checked)} />

@@ -9,6 +9,8 @@ export type ContextMenuContextId =
   | "chat"
   | "pdf"
   | "image"
+  | "function"
+  | "graph"
   | "goal"
   | "flashcard"
   | "archive"
@@ -38,6 +40,7 @@ export interface ContextMenuContextDef {
 }
 
 export const BASE_NODE_ITEM_IDS = [
+  "node.bookmark",
   "node.hide",
   "node.stackOutput",
   "node.openInspector",
@@ -78,6 +81,8 @@ export const CONTEXT_MENU_CONTEXTS: ContextMenuContextDef[] = [
     shortLabel: "Section",
     description: "Right-clicking a visual section frame.",
     group: "surfaces",
+    parentId: "node",
+    applicableInheritedIds: ["node.bookmark"],
   },
   {
     id: "edge",
@@ -97,6 +102,24 @@ export const CONTEXT_MENU_CONTEXTS: ContextMenuContextDef[] = [
     group: "nodes",
   },
   {
+    id: "function",
+    label: "Meta Node",
+    shortLabel: "Meta",
+    description: "Transformative Select and Split cards",
+    group: "nodes",
+    parentId: "node",
+    applicableInheritedIds: ["node.hide", "node.zoom", "node.delete"],
+  },
+  {
+    id: "graph",
+    label: "Stats Node",
+    shortLabel: "Stats",
+    description: "Chart or list visualization with an editor in the inspector.",
+    group: "nodes",
+    parentId: "node",
+    applicableInheritedIds: ["node.bookmark", "node.hide", "node.stackOutput", "node.link", "node.group", "node.collapseArchive", "node.zoom", "node.delete"],
+  },
+  {
     id: "note",
     label: "Note Card",
     shortLabel: "Note",
@@ -104,6 +127,7 @@ export const CONTEXT_MENU_CONTEXTS: ContextMenuContextDef[] = [
     group: "nodes",
     parentId: "node",
     applicableInheritedIds: [
+      "node.bookmark",
       "node.hide",
       "node.stackOutput",
       "node.openInspector",
@@ -131,6 +155,7 @@ export const CONTEXT_MENU_CONTEXTS: ContextMenuContextDef[] = [
     group: "nodes",
     parentId: "node",
     applicableInheritedIds: [
+      "node.bookmark",
       "node.hide",
       "node.stackOutput",
       "node.openInspector",
@@ -158,6 +183,7 @@ export const CONTEXT_MENU_CONTEXTS: ContextMenuContextDef[] = [
     group: "nodes",
     parentId: "browser",
     applicableInheritedIds: [
+      "node.bookmark",
       "node.hide",
       "node.stackOutput",
       "node.openInspector",
@@ -189,6 +215,7 @@ export const CONTEXT_MENU_CONTEXTS: ContextMenuContextDef[] = [
     group: "nodes",
     parentId: "node",
     applicableInheritedIds: [
+      "node.bookmark",
       "node.hide",
       "node.stackOutput",
       "node.openInspector",
@@ -212,6 +239,7 @@ export const CONTEXT_MENU_CONTEXTS: ContextMenuContextDef[] = [
     group: "nodes",
     parentId: "node",
     applicableInheritedIds: [
+      "node.bookmark",
       "node.hide",
       "node.stackOutput",
       "node.openInspector",
@@ -235,6 +263,7 @@ export const CONTEXT_MENU_CONTEXTS: ContextMenuContextDef[] = [
     group: "nodes",
     parentId: "node",
     applicableInheritedIds: [
+      "node.bookmark",
       "node.hide",
       "node.stackOutput",
       "node.chainForward",
@@ -255,6 +284,7 @@ export const CONTEXT_MENU_CONTEXTS: ContextMenuContextDef[] = [
     group: "nodes",
     parentId: "node",
     applicableInheritedIds: [
+      "node.bookmark",
       "node.hide",
       "node.stackOutput",
       "node.chainForward",
@@ -276,6 +306,7 @@ export const CONTEXT_MENU_CONTEXTS: ContextMenuContextDef[] = [
     group: "nodes",
     parentId: "node",
     applicableInheritedIds: [
+      "node.bookmark",
       "node.hide",
       "node.stackOutput",
       "node.openInspector",
@@ -290,10 +321,10 @@ export const CONTEXT_MENU_CONTEXTS: ContextMenuContextDef[] = [
     id: "stack",
     label: "Research Stack",
     shortLabel: "Stack",
-    description: "Layered card stacks — inherits Hide & Stack output from All Nodes plus stack actions.",
+    description: "Layered card stacks — inherits Hide, Stack output and Delete from All Nodes plus stack actions.",
     group: "nodes",
     parentId: "node",
-    applicableInheritedIds: ["node.hide", "node.stackOutput"],
+    applicableInheritedIds: ["node.bookmark", "node.hide", "node.stackOutput", "node.delete"],
   },
   {
     id: "symlink",
@@ -303,6 +334,7 @@ export const CONTEXT_MENU_CONTEXTS: ContextMenuContextDef[] = [
     group: "nodes",
     parentId: "node",
     applicableInheritedIds: [
+      "node.bookmark",
       "node.hide",
       "node.stackOutput",
       "node.chainForward",
@@ -318,6 +350,12 @@ export const CONTEXT_MENU_CONTEXTS: ContextMenuContextDef[] = [
 
 export const CONTEXT_MENU_ITEMS: ContextMenuItemDef[] = [
   // ---- Base Node Actions (inherited by all node types) ----
+  {
+    id: "node.bookmark",
+    ownerContext: "node",
+    label: "Bookmark / Unbookmark node",
+    description: "Save a live node reference in the floating bookmark shelf",
+  },
   {
     id: "node.hide",
     ownerContext: "node",
@@ -497,6 +535,13 @@ export const CONTEXT_MENU_ITEMS: ContextMenuItemDef[] = [
     description: "Toggle between clean Markdown reader and live embedded webpage",
   },
   {
+    id: "browser.exploreCitations",
+    ownerContext: "browser",
+    label: "Explore citations & references…",
+    description:
+      "Fetch foundational references and citing papers via OpenAlex to expand a literature tree",
+  },
+  {
     id: "browser.openExternalUrl",
     ownerContext: "browser",
     label: "Open original URL",
@@ -631,6 +676,14 @@ export const CONTEXT_MENU_ITEMS: ContextMenuItemDef[] = [
 
   // ---- Empty Canvas Pane ----
   {
+    id: "pane.researchHarvest",
+    ownerContext: "pane",
+    label: "Harvest resources on topic…",
+    description:
+      "Open multi-source Research Harvest (Wikipedia, OpenAlex, Semantic Scholar, Books, Open PDFs, Web)",
+    shortcut: "⌘⇧H",
+  },
+  {
     id: "pane.appendWeb",
     ownerContext: "pane",
     label: "Append Wikipedia / Web page",
@@ -649,6 +702,36 @@ export const CONTEXT_MENU_ITEMS: ContextMenuItemDef[] = [
     label: "New note here",
     description: "Create a Markdown note card at the clicked position",
     shortcut: "N",
+  },
+  {
+    id: "pane.newSelectFunction",
+    ownerContext: "pane",
+    label: "New Select Meta Node",
+    description: "Select one part from a connected source",
+  },
+  {
+    id: "pane.newSplitFunction",
+    ownerContext: "pane",
+    label: "New Split Function",
+    description: "Create a transformative Split function here",
+  },
+  {
+    id: "function.runSplit",
+    ownerContext: "function",
+    label: "Run Split function",
+    description: "Run the function using its current output preview",
+  },
+  {
+    id: "graph.openInspector",
+    ownerContext: "graph",
+    label: "Edit Stats",
+    description: "Open Stats inspector",
+  },
+  {
+    id: "pane.newGraph",
+    ownerContext: "pane",
+    label: "New Stats node",
+    description: "Create a data visualization at the cursor",
   },
   {
     id: "pane.newGoal",

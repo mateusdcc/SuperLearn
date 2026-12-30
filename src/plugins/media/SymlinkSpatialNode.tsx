@@ -2,6 +2,7 @@ import React, { useContext } from "react";
 import { Handle, Node, NodeProps, NodeResizer, Position } from "@xyflow/react";
 import {
   Archive,
+  Bookmark,
   ArrowUpRight,
   Check,
   ChevronDown,
@@ -17,6 +18,8 @@ import {
   Target,
   Trash2,
 } from "lucide-react";
+import { getReferenceTarget, resolveSymlinkTarget } from "@/lib/bookmarks";
+import { dispatchResearchCanvasAction } from "@/lib/commandActions";
 import { useInvestigationStore } from "@/store/useInvestigationStore";
 import type {
   ArchiveNodeModel,
@@ -60,11 +63,13 @@ export const SymlinkSpatialNode = React.memo(function SymlinkSpatialNode({
   const palette = CARD_PALETTES[data.color || "lavender"] || CARD_PALETTES.lavender;
 
   // Live-subscribe to the target session so edits anywhere in the vault reflect instantly
-  const targetSession = useInvestigationStore(
-    (s) => s.sessions[symlink.targetCaseId]
+  const resolvedCaseId = useInvestigationStore((s) =>
+    resolveSymlinkTarget(symlink, s.sessions)?.caseId ?? symlink.targetCaseId
   );
+  const targetSession = useInvestigationStore((s) => s.sessions[resolvedCaseId]);
+  const resolvedTarget = getReferenceTarget(targetSession, symlink.targetId);
   const targetCaseTitle = useInvestigationStore(
-    (s) => s.cases.find((c) => c.id === symlink.targetCaseId)?.title || "Folder"
+    (s) => s.cases.find((c) => c.id === resolvedCaseId)?.title || "Folder"
   );
   const activeCaseId = useInvestigationStore((s) => s.activeCaseId);
 
@@ -153,6 +158,35 @@ export const SymlinkSpatialNode = React.memo(function SymlinkSpatialNode({
       symlink.targetKind === "image" ||
       symlink.targetKind === "pdf" ||
       symlink.targetKind === "archive");
+
+  if (symlink.bookmark) {
+    return (
+      <div data-bookmark-node="true" data-symlink-node="true" data-symlink-id={symlink.id}
+        data-symlink-target-id={symlink.targetId} data-symlink-target-kind={symlink.targetKind}
+        onDoubleClick={(event) => { event.stopPropagation(); if (resolvedTarget) dispatchResearchCanvasAction("bookmarkJump", symlink.id); }}
+        className={cn("group relative flex h-full w-full flex-col justify-center gap-1 rounded-xl border border-dashed px-3 py-2 shadow-sm",
+          resolvedTarget ? "border-amber-400 bg-amber-50" : "border-rose-400 bg-rose-50",
+          selected && "ring-2 ring-amber-500/40", data.isConnectSource && "ring-2 ring-blue-500")}>
+        {([["left", Position.Left], ["top", Position.Top], ["right", Position.Right], ["bottom", Position.Bottom]] as const).map(([id, position]) =>
+          <Handle key={id} type="source" id={id} position={position} className="!h-2.5 !w-2.5 !border-2 !border-white !bg-amber-600" />
+        )}
+        <div data-node-header className="flex min-w-0 items-center gap-1.5">
+          <Bookmark size={13} className="shrink-0 text-amber-700" />
+          <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-zinc-800" title={resolvedTarget?.title}>{resolvedTarget?.title || "Original node missing"}</span>
+          <button type="button" aria-label="Go to original bookmark node" title="Go to original" disabled={!resolvedTarget}
+            className="nodrag shrink-0 rounded p-0.5 text-zinc-500 hover:bg-amber-100 hover:text-zinc-900 disabled:opacity-30"
+            onClick={(event) => { event.stopPropagation(); dispatchResearchCanvasAction("bookmarkJump", symlink.id); }}><ArrowUpRight size={13} /></button>
+          <button type="button" aria-label="Remove bookmark reference" title="Remove reference (keeps original)"
+            className="nodrag shrink-0 rounded p-0.5 text-zinc-400 hover:bg-rose-100 hover:text-rose-700"
+            onClick={(event) => { event.stopPropagation(); dispatchResearchCanvasAction("bookmarkDeleteReference", symlink.id); }}><Trash2 size={12} /></button>
+        </div>
+        {!data.collapsed && <div className="flex min-w-0 items-center gap-1.5 text-[10px] text-zinc-500">
+          <Link2 size={11} className="shrink-0 text-amber-700" />
+          <span className="truncate capitalize">{resolvedTarget ? `Bookmark · ${resolvedTarget.kind} · ${targetCaseTitle}` : "Broken bookmark reference"}</span>
+        </div>}
+      </div>
+    );
+  }
 
   return (
     <div

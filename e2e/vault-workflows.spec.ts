@@ -37,20 +37,20 @@ test("opens CLI settings and creates folders from the vault dialog", async ({ pa
   await page.goto("/");
 
   await page.keyboard.press("ControlOrMeta+k");
-  await expect(page.getByPlaceholder(/Search commands, browse pages/i)).toBeVisible();
-  await page.getByText("AI CLI Engine Settings").click();
+  await expect(page.getByPlaceholder(/Search commands/i)).toBeVisible();
+  await page.getByRole("option", { name: /Configure Local AI CLI/ }).click();
   await expect(page.getByRole("heading", { name: "AI CLI Engine" })).toBeVisible();
   await expect(page.getByText(/no API keys/i)).toBeVisible();
   await page.keyboard.press("Escape");
 
   await page.keyboard.press("ControlOrMeta+k");
-  await page.getByText("Vault Folders & Templates").click();
+  await page.getByRole("option", { name: /Switch \/ Manage Vault Folders/ }).click();
   const dialog = page.getByRole("dialog", { name: "Vault Folders" });
   await dialog.getByRole("button", { name: /The Determinant Paradox/ }).click();
   await expect(page.getByRole("banner").getByRole("button", { name: "The Determinant Paradox" })).toBeVisible();
 
   await page.keyboard.press("ControlOrMeta+k");
-  await page.getByText("Vault Folders & Templates").click();
+  await page.getByRole("option", { name: /Switch \/ Manage Vault Folders/ }).click();
   await dialog.getByRole("tab", { name: "New folder" }).click();
   await dialog.getByRole("textbox", { name: "Folder name" }).fill("Reading notes");
   await dialog.getByRole("button", { name: "Create folder" }).click();

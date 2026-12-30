@@ -1,3 +1,4 @@
+import { passageReferenceHtml } from "@/plugins/passages/passageModel";
 import { escapeHtml, uid } from "@/lib/utils";
 import type {
   CanvasCardLayout,
@@ -141,7 +142,7 @@ export const createPdfSlice: StoreSliceCreator<PdfSlice> = (
     }));
   },
 
-  extractPdfQuoteToNote: (pdfId, page, text) => {
+  extractPdfQuoteToNote: (pdfId, page, text, anchor) => {
     const clean = text.trim();
     if (!clean) return null;
     const session = get().getActiveSession();
@@ -153,7 +154,14 @@ export const createPdfSlice: StoreSliceCreator<PdfSlice> = (
     const noteId = uid("note");
     const defaultColor = get().appSettings.defaultNoteColor || "sage";
     const safeQuote = escapeHtml(clean);
-    const html = `<blockquote><p>${safeQuote}</p></blockquote><p><em>Source: ${escapeHtml(pdf.title)} (p. ${page})</em></p><p></p>`;
+    const existing = pdf.highlights.find(h => h.id === anchor?.highlightId);
+    const highlight: PdfHighlight | undefined = existing || (anchor?.rects?.length ? {
+      id: uid("pdfhl"), page, text: clean, color: "yellow", rects: anchor.rects, createdAt: new Date().toISOString(),
+    } : undefined);
+    const reference = { kind: "pdf" as const, cardId: pdf.id, type: highlight ? "highlight" as const : "page" as const,
+      anchorId: highlight?.id || `page-${page}-${anchor?.offset ?? 0}`, page, quote: clean, offset: anchor?.offset, length: anchor?.length };
+    const citation = `<p data-passage-block="${uid("block")}">${passageReferenceHtml(reference)}</p>`;
+    const html = `<blockquote><p>${safeQuote}</p></blockquote><p><em>Source: ${escapeHtml(pdf.title)} (p. ${page})</em></p>${citation}<p></p>`;
     const note: FieldNote = {
       id: noteId,
       title: `${pdf.title} · p.${page}`,
@@ -176,6 +184,7 @@ export const createPdfSlice: StoreSliceCreator<PdfSlice> = (
       return {
         ...cur,
         notes: [note, ...cur.notes],
+        pdfs: highlight && !existing ? cur.pdfs.map(p => p.id === pdfId ? { ...p, highlights: [...p.highlights, highlight] } : p) : cur.pdfs,
         archives: activeArchId
           ? (cur.archives || []).map((a) =>
               a.id === activeArchId && !a.memberIds.includes(note.id)

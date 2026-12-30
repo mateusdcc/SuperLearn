@@ -3,6 +3,7 @@ import { CANVAS_BUTTONS, CANVAS_HINTS } from "@/lib/canvasToolbar";
 import { DEFAULT_CHAT_SETTINGS } from "@/lib/chatSettings";
 import { getPlatform, isTauriRuntime } from "@/kernel/platform";
 import type { AppSettings, CardColor, HotkeyActionId } from "@/types/investigation";
+import { DEFAULT_NOTE_MATH } from "@/types/noteMath";
 import type { InvestigationStore } from "./types";
 
 export const MAX_HISTORY = 60;
@@ -43,6 +44,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   openBrowserNoteByDefault: false,
   reduceMotion: false,
 
+  noteMath: DEFAULT_NOTE_MATH,
   editorFontFamily: "sans",
   editorFontSize: 15,
   editorLineHeight: 1.72,
@@ -67,10 +69,15 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   defaultSearchTab: "wikipedia",
   searchEnabledProviders: {
     wikipedia: true,
+    openalex: true,
+    semanticScholar: true,
+    books: true,
     arxiv: true,
     literature: true,
     web: true,
   },
+  searxngUrl: "",
+  useJinaReaderFallback: true,
   searchMaxResults: 8,
   searchDebounceMs: 280,
   sentenceSearchSources: {

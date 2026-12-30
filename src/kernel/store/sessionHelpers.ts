@@ -1,3 +1,5 @@
+import { ensurePassageAnchors } from "@/lib/passageAnchors";
+import { GRAPH_HEIGHT, GRAPH_WIDTH } from "@/plugins/charts/chartActions";
 import { computeShortestHandles } from "@/lib/shortestHandles";
 import type {
   CanvasCardLayout,
@@ -21,6 +23,8 @@ export function captureSnapshot(
     sources: session.sources,
     notes: session.notes,
     goals: session.goals || [],
+    graphs: session.graphs || [],
+    functions: session.functions || [],
     flashcards: session.flashcards || [],
     images: session.images || [],
     pdfs: session.pdfs || [],
@@ -76,6 +80,12 @@ export function buildDefaultLayouts(
       color: "lavender",
     };
   });
+  (caseDef.starterGraphs || []).forEach((graph, idx) => {
+    layouts[graph.id] = {
+      x: 60 + idx * (GRAPH_WIDTH + 40), y: 1120,
+      width: GRAPH_WIDTH, height: GRAPH_HEIGHT, color: "white",
+    };
+  });
   return layouts;
 }
 
@@ -109,13 +119,17 @@ export function createInitialSession(caseDef: CaseDefinition): CaseSessionState 
     sources: caseDef.starterSources.map((s) => ({ ...s })),
     notes: caseDef.starterNotes.map((n) => ({
       ...n,
+      html: ensurePassageAnchors(n.html),
       color: n.color || cardLayouts[n.id]?.color || "sage",
     })),
     goals: JSON.parse(JSON.stringify(caseDef.starterGoals || [])),
+    graphs: JSON.parse(JSON.stringify(caseDef.starterGraphs || [])),
+    functions: [],
     flashcards: JSON.parse(JSON.stringify(caseDef.starterFlashcards || [])),
     images: JSON.parse(JSON.stringify(caseDef.starterImages || [])),
     pdfs: JSON.parse(JSON.stringify(caseDef.starterPdfs || [])),
     symlinks: JSON.parse(JSON.stringify(caseDef.starterSymlinks || [])),
+    bookmarks: [],
     archives: [],
     edges: caseDef.starterEdges.map((e) => ({ ...e })),
     groups: JSON.parse(JSON.stringify(caseDef.starterGroups || [])),
@@ -149,6 +163,7 @@ export function normalizeSession(
   const rawNotes = Array.isArray(raw.notes) ? raw.notes : base.notes;
   const notes = rawNotes.map((n) => ({
     ...n,
+    html: ensurePassageAnchors(n.html),
     color: n.color || cardLayouts[n.id]?.color || "sage",
   }));
 
@@ -165,11 +180,14 @@ export function normalizeSession(
     sources: Array.isArray(raw.sources) ? raw.sources : base.sources,
     notes,
     goals: Array.isArray(raw.goals) ? raw.goals : base.goals,
+    graphs: Array.isArray(raw.graphs) ? raw.graphs : base.graphs,
+    functions: Array.isArray(raw.functions) ? raw.functions.filter((node) => node && typeof node.id === "string" && (node.kind === "split" || node.kind === "select")) : [],
     flashcards: Array.isArray(raw.flashcards) ? raw.flashcards : base.flashcards,
     images: Array.isArray(raw.images) ? raw.images : base.images,
     pdfs: Array.isArray(raw.pdfs) ? raw.pdfs : base.pdfs,
     symlinks: Array.isArray(raw.symlinks) ? raw.symlinks : base.symlinks,
-    archives: Array.isArray(raw.archives) ? raw.archives : [],
+    bookmarks: Array.isArray(raw.bookmarks) ? [...new Set(raw.bookmarks.filter((id) => typeof id === "string"))] : [],
+    archives: Array.isArray(raw.archives) ? raw.archives.map(a => ({ ...a, html: ensurePassageAnchors(a.html) })) : [],
     edges: Array.isArray(raw.edges) ? raw.edges : base.edges,
     groups: Array.isArray(raw.groups) ? raw.groups : base.groups,
     cardLayouts,

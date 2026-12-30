@@ -1,6 +1,15 @@
+import { openPassage } from "@/plugins/passages/passageNavigation";
 import { getLiteratureArticle, searchLiterature } from "@/services/literatureSearch";
-import { getCardOwnerArchiveId, getVisibleCardIdSet } from "@/lib/archiveUtils";
+import { getVisibleCardIdSet } from "@/lib/archiveUtils";
 import { runCommandAction } from "@/lib/commandActions";
+import {
+  buildWebSearchOptionsFromSettings,
+  clipSearchResultItem,
+  downloadAndIngestRemotePdf,
+  isPaperKind,
+  runResearchHarvest,
+} from "@/lib/researchHarvest";
+import { ResearchHarvestView } from "./ResearchHarvestView";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
@@ -8,8 +17,10 @@ import {
   BookOpenText,
   Check,
   ExternalLink,
+  FileDown,
   FileText,
   FileUp,
+  GitBranch,
   Globe,
   Highlighter,
   Layers,
@@ -21,12 +32,13 @@ import {
   Search,
   Settings,
   SlidersHorizontal,
+  Sparkles,
 } from "lucide-react";
 import { toast } from "sonner";
-import { navigateWorkspace } from "@/lib/workspaceNavigation";
 import { useInvestigationStore } from "@/store/useInvestigationStore";
 import {
   extractWikiLangFromUrl,
+  fetchPaperCitations,
   fetchUrlArticle,
   searchSentencesInContext,
   searchWebSources,
@@ -34,8 +46,15 @@ import {
 import {
   searchAcrossCanvasPdfs,
   type PdfSearchMatch,
+  pdfMatchReference,
 } from "@/lib/pdfAssets";
-import type { ClippedArticle, OmnibarSearchTab, SentenceMatchItem } from "@/types/investigation";
+import type {
+  ClippedArticle,
+  OmnibarSearchTab,
+  PaperCitationsResponse,
+  SearchResultItem,
+  SentenceMatchItem,
+} from "@/types/investigation";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { kernel } from "@/kernel";
 import { bootstrapSuperLearnKernel } from "@/plugins";
@@ -118,12 +137,15 @@ function ResearchOmnibarBody({
   );
   const selectedCanvasIds = useInvestigationStore((s) => s.selectedCanvasIds);
   const appSettings = useInvestigationStore((s) => s.appSettings);
-  const updatePdfNode = useInvestigationStore((s) => s.updatePdfNode);
+  const createPdfNode = useInvestigationStore((s) => s.createPdfNode);
+  const addEvidenceEdge = useInvestigationStore((s) => s.addEvidenceEdge);
+  const collapseSelectionIntoArchive = useInvestigationStore(
+    (s) => s.collapseSelectionIntoArchive
+  );
+  const activeVaultPath = useInvestigationStore((s) => s.activeVault?.path ?? null);
   const extractPdfQuoteToNote = useInvestigationStore(
     (s) => s.extractPdfQuoteToNote
   );
-  const setSelectedItem = useInvestigationStore((s) => s.setSelectedItem);
-  const setRightPanelOpen = useInvestigationStore((s) => s.setRightPanelOpen);
 
   const archiveId = useInvestigationStore((s) => s.activeArchiveId);
   const canvasPdfs = useMemo(() => {
@@ -156,6 +178,9 @@ function ResearchOmnibarBody({
       : ["en"];
   const enabledProviders = appSettings.searchEnabledProviders || {
     wikipedia: true,
+    openalex: true,
+    semanticScholar: true,
+    books: true,
     arxiv: true,
     literature: true,
     web: true,
@@ -168,6 +193,14 @@ function ResearchOmnibarBody({
   const visibleTabs = useMemo(() => {
     const tabs = FILTER_TABS.filter((t) => {
       if (t.id === "wikipedia") return enabledProviders.wikipedia !== false;
+      if (t.id === "papers") {
+        return (
+          enabledProviders.openalex !== false ||
+          enabledProviders.semanticScholar !== false ||
+          enabledProviders.arxiv !== false
+        );
+      }
+      if (t.id === "books") return enabledProviders.books !== false;
       if (t.id === "literature") return enabledProviders.literature !== false;
       if (t.id === "arxiv") return enabledProviders.arxiv !== false;
       if (t.id === "web") return enabledProviders.web !== false;
@@ -178,9 +211,12 @@ function ResearchOmnibarBody({
           sentenceSources.reddit !== false
         );
       }
-      if (t.id === "all") {
+      if (t.id === "all" || t.id === "harvest") {
         return (
           enabledProviders.wikipedia !== false ||
+          enabledProviders.openalex !== false ||
+          enabledProviders.semanticScholar !== false ||
+          enabledProviders.books !== false ||
           enabledProviders.arxiv !== false ||
           enabledProviders.literature !== false ||
           enabledProviders.web !== false
@@ -193,6 +229,16 @@ function ResearchOmnibarBody({
 
   const [input, setInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [secondaryQuery, setSecondaryQuery] = useState("");
+  const [debouncedSecondaryQuery, setDebouncedSecondaryQuery] = useState("");
+  const [showSecondaryInput, setShowSecondaryInput] = useState(false);
+  const [selectedHarvestIds, setSelectedHarvestIds] = useState<string[]>([]);
+  const [importingPdfId, setImportingPdfId] = useState<string | null>(null);
+  const [isBatchAdding, setIsBatchAdding] = useState(false);
+  const [activeCitations, setActiveCitations] =
+    useState<PaperCitationsResponse | null>(null);
+  const [citationsLoading, setCitationsLoading] = useState(false);
+  const [citationsError, setCitationsError] = useState<string | null>(null);
   const [filter, setFilter] = useState<OmnibarSearchTab>(
     initialTab || appSettings.defaultSearchTab || "wikipedia"
   );
@@ -229,9 +275,19 @@ function ResearchOmnibarBody({
       setActiveIdx(0);
       setSelectedSentenceIds([]);
       setSelectedPdfMatchIds([]);
+      setSelectedHarvestIds([]);
+      setActiveCitations(null);
+      setCitationsError(null);
       setTimeout(() => inputRef.current?.focus(), 30);
     }
   }, [open, seedQuery, initialTab, appSettings.defaultSearchTab, visibleTabs]);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSecondaryQuery(secondaryQuery.trim());
+    }, appSettings.searchDebounceMs || 280);
+    return () => clearTimeout(t);
+  }, [secondaryQuery, appSettings.searchDebounceMs]);
 
   useEffect(() => {
     const trimmed = input.trim();
@@ -244,6 +300,7 @@ function ResearchOmnibarBody({
       setActiveIdx(0);
       setSelectedSentenceIds([]);
       setSelectedPdfMatchIds([]);
+      setSelectedHarvestIds([]);
     }, appSettings.searchDebounceMs || 280);
     return () => clearTimeout(t);
   }, [input, appSettings.searchDebounceMs]);
@@ -252,11 +309,32 @@ function ResearchOmnibarBody({
     input.trim().startsWith("http://") || input.trim().startsWith("https://");
   const isSentenceMode = filter === "sentences";
   const isPdfSearchMode = filter === "pdfs";
+  const isHarvestMode = filter === "harvest";
 
   const wikiLangKey = wikiLanguages.join(",");
-  const providersKey = `${enabledProviders.wikipedia}-${enabledProviders.arxiv}-${enabledProviders.web}-${enabledProviders.literature}`;
+  const providersKey = `${enabledProviders.wikipedia}-${enabledProviders.openalex}-${enabledProviders.semanticScholar}-${enabledProviders.books}-${enabledProviders.arxiv}-${enabledProviders.web}-${enabledProviders.literature}-${appSettings.searxngUrl || ""}`;
   const sentenceSourcesKey = `${sentenceSources.wikipedia}-${sentenceSources.hackerNews}-${sentenceSources.reddit}`;
   const selectedPdfKey = Array.from(selectedPdfIdSet).sort().join(",");
+  const useJinaFallback = appSettings.useJinaReaderFallback !== false;
+
+  const harvestQuery = useQuery({
+    queryKey: [
+      "omnibar-harvest",
+      debouncedQuery,
+      debouncedSecondaryQuery,
+      wikiLangKey,
+      appSettings.searchMaxResults,
+      providersKey,
+    ],
+    queryFn: () =>
+      runResearchHarvest(debouncedQuery, debouncedSecondaryQuery, appSettings),
+    enabled:
+      open &&
+      isHarvestMode &&
+      !isDirectUrl &&
+      (debouncedQuery.length >= 2 || debouncedSecondaryQuery.length >= 2),
+    staleTime: 1000 * 60 * 5,
+  });
 
   const searchQuery = useQuery({
     queryKey: [
@@ -270,10 +348,11 @@ function ResearchOmnibarBody({
     queryFn: async () => {
       const limit = appSettings.searchMaxResults;
       if (filter === "literature") return searchLiterature(debouncedQuery, limit);
+      const webOpts = buildWebSearchOptionsFromSettings(appSettings, limit);
       const web = searchWebSources(
         debouncedQuery,
         filter === "sentences" || filter === "pdfs" ? "all" : filter,
-        { wikipediaLanguages: wikiLanguages, maxResults: limit, enabledProviders }
+        webOpts
       );
       if (filter !== "all" || enabledProviders.literature === false) return web;
       const [webResults, papers] = await Promise.allSettled([web, searchLiterature(debouncedQuery, limit)]);
@@ -290,6 +369,7 @@ function ResearchOmnibarBody({
       open &&
       !isSentenceMode &&
       !isPdfSearchMode &&
+      !isHarvestMode &&
       !isDirectUrl &&
       debouncedQuery.length >= 2,
     staleTime: 1000 * 60 * 5,
@@ -328,8 +408,17 @@ function ResearchOmnibarBody({
   });
 
   const appendMutation = useMutation({
-    mutationFn: async (params: { url: string; keepOpen?: boolean; clipped?: ClippedArticle }) => {
-      const article = params.clipped ?? await fetchUrlArticle(params.url);
+    mutationFn: async (params: {
+      url: string;
+      keepOpen?: boolean;
+      clipped?: ClippedArticle;
+      item?: SearchResultItem;
+    }) => {
+      const article = params.clipped
+        ? params.clipped
+        : params.item
+        ? await clipSearchResultItem(params.item, useJinaFallback)
+        : await fetchUrlArticle(params.url, { useJinaReader: useJinaFallback });
       return { article, keepOpen: params.keepOpen };
     },
     onSuccess: ({ article, keepOpen }) => {
@@ -358,35 +447,143 @@ function ResearchOmnibarBody({
     },
   });
 
+  const handleImportRemotePdf = async (item: SearchResultItem) => {
+    if (!item.pdf_url) return;
+    setImportingPdfId(item.id);
+    try {
+      const saved = await downloadAndIngestRemotePdf(item, activeVaultPath);
+      const basePos = spawnPos || getDefaultSpawnPos?.();
+      const parentId =
+        appSettings.searchAutoLinkToSelected !== false &&
+        !spawnPos &&
+        selectedCanvasIds.length === 1 &&
+        session.sources.some((s) => s.id === selectedCanvasIds[0])
+          ? selectedCanvasIds[0]
+          : undefined;
+      const created = createPdfNode({
+        title: saved.title,
+        src: saved.src,
+        fileName: saved.fileName,
+        pageCount: saved.pageCount,
+        extractedText: saved.extractedText,
+        x: basePos?.x,
+        y: basePos?.y,
+      });
+      if (parentId) {
+        addEvidenceEdge(parentId, created.id, "CITES", "PDF");
+      }
+      toast.success(`Imported open-access PDF "${created.title}" (${saved.pageCount}p)`);
+      onCardSpawned?.(created.id);
+      if (!appSettings.searchKeepOpenAfterAdd && !isHarvestMode) {
+        setOpen(false);
+        setInput("");
+      }
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Could not download open-access PDF"
+      );
+    } finally {
+      setImportingPdfId(null);
+    }
+  };
+
+  const handleOpenCitationsForItem = async (item: SearchResultItem) => {
+    const identifier = item.openalex_id || item.doi || item.url || item.title;
+    setCitationsLoading(true);
+    setCitationsError(null);
+    setActiveCitations(null);
+    try {
+      const res = await fetchPaperCitations(identifier, 12);
+      setActiveCitations(res);
+    } catch (err) {
+      setCitationsError(
+        err instanceof Error ? err.message : "Could not load citation graph"
+      );
+    } finally {
+      setCitationsLoading(false);
+    }
+  };
+
+  const handleBatchAddHarvest = async (
+    items: SearchResultItem[],
+    asArchive: boolean
+  ) => {
+    if (items.length === 0) return;
+    setIsBatchAdding(true);
+    try {
+      const basePos = spawnPos || getDefaultSpawnPos?.() || { x: 240, y: 160 };
+      const parentId =
+        !asArchive &&
+        appSettings.searchAutoLinkToSelected !== false &&
+        !spawnPos &&
+        selectedCanvasIds.length === 1 &&
+        session.sources.some((s) => s.id === selectedCanvasIds[0])
+          ? selectedCanvasIds[0]
+          : undefined;
+
+      const spawnedIds: string[] = [];
+      const cols = Math.min(3, Math.max(1, Math.ceil(Math.sqrt(items.length))));
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        const pos = {
+          x: basePos.x + col * 430,
+          y: basePos.y + row * 380,
+        };
+        const article = await clipSearchResultItem(item, useJinaFallback);
+        const created = spawnBrowserCardFromArticle(
+          article,
+          i === 0 ? parentId : undefined,
+          pos
+        );
+        spawnedIds.push(created.id);
+      }
+
+      if (asArchive && spawnedIds.length > 0) {
+        const topic = debouncedQuery || input.trim() || "Research Harvest";
+        const archive = collapseSelectionIntoArchive(
+          spawnedIds,
+          `Harvest: ${topic}`
+        );
+        if (archive) {
+          onCardSpawned?.(archive.id);
+          toast.success(
+            `Harvested ${spawnedIds.length} resources into archive "${archive.title}"`
+          );
+        } else {
+          onCardSpawned?.(spawnedIds[0]);
+        }
+      } else if (spawnedIds.length > 0) {
+        onCardSpawned?.(spawnedIds[0]);
+        toast.success(
+          `Added ${spawnedIds.length} harvested resource${
+            spawnedIds.length === 1 ? "" : "s"
+          } to canvas`
+        );
+      }
+
+      setSelectedHarvestIds([]);
+      if (!appSettings.searchKeepOpenAfterAdd) {
+        setOpen(false);
+        setInput("");
+      }
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Could not harvest selected resources"
+      );
+    } finally {
+      setIsBatchAdding(false);
+    }
+  };
+
   const results = searchQuery.data || [];
   const sentenceResults = sentenceQuery.data || [];
   const pdfResults = pdfSearchQuery.data || [];
 
   const jumpToPdfMatch = (match: PdfSearchMatch) => {
-    const state = useInvestigationStore.getState();
-    let focusId = match.pdfId;
-    let ownerId = getCardOwnerArchiveId(focusId, session.archives);
-    const seen = new Set<string>();
-    while (ownerId && !seen.has(ownerId) && session.archives.some((archive) => archive.id === ownerId && archive.stack)) {
-      seen.add(ownerId);
-      state.setStackMember(ownerId, focusId);
-      focusId = ownerId;
-      ownerId = getCardOwnerArchiveId(ownerId, session.archives);
-    }
-    navigateWorkspace(
-      { archiveId: ownerId, mode: "canvas" },
-      () => {
-        updatePdfNode(match.pdfId, { currentPage: match.page });
-        setSelectedItem({ type: "pdf", id: match.pdfId });
-        setRightPanelOpen(true);
-        window.dispatchEvent(
-          new CustomEvent("superlearn:focus-node", {
-            detail: { nodeId: focusId },
-          })
-        );
-      }
-    );
     setOpen(false);
+    openPassage(pdfMatchReference(match));
     toast.success(`Jumped to "${match.pdfTitle}" · p. ${match.page}`);
   };
 
@@ -403,7 +600,7 @@ function ResearchOmnibarBody({
     if (picked.length === 0) return;
     let lastCreatedId: string | null = null;
     for (const m of picked) {
-      const created = extractPdfQuoteToNote(m.pdfId, m.page, m.excerpt);
+      const created = extractPdfQuoteToNote(m.pdfId, m.page, m.excerpt, { highlightId: m.highlightId, offset: m.matchOffset, length: m.matchLength });
       if (created) lastCreatedId = created.id;
     }
     if (lastCreatedId) onCardSpawned?.(lastCreatedId);
@@ -524,10 +721,18 @@ function ResearchOmnibarBody({
         return;
       }
 
+      if (isHarvestMode) {
+        if (input.trim().length >= 2) {
+          setDebouncedQuery(input.trim());
+        }
+        return;
+      }
+
       if (results[activeIdx]) {
         appendMutation.mutate({
           url: results[activeIdx].url,
           clipped: getLiteratureArticle(results[activeIdx]),
+          item: results[activeIdx],
           keepOpen: e.shiftKey,
         });
       } else if (input.trim().length >= 2) {
@@ -538,7 +743,11 @@ function ResearchOmnibarBody({
 
   const isBusy =
     appendMutation.isPending ||
-    (isSentenceMode
+    isBatchAdding ||
+    Boolean(importingPdfId) ||
+    (isHarvestMode
+      ? harvestQuery.isFetching
+      : isSentenceMode
       ? sentenceQuery.isFetching
       : isPdfSearchMode
       ? pdfSearchQuery.isFetching
@@ -556,7 +765,10 @@ function ResearchOmnibarBody({
   return (
     <Dialog open={open} onOpenChange={(v) => setOpen(v)}>
       <DialogContent
-        className="max-w-xl gap-0 overflow-hidden p-0"
+        className={cn(
+          "gap-0 overflow-hidden p-0",
+          isHarvestMode ? "max-w-2xl" : "max-w-xl"
+        )}
         aria-describedby={undefined}
       >
         <DialogTitle className="sr-only">Research Browser Omnibar</DialogTitle>
@@ -567,6 +779,8 @@ function ResearchOmnibarBody({
             <Loader2 className="h-4 w-4 shrink-0 animate-spin text-zinc-500" />
           ) : isDirectUrl ? (
             <Link className="h-4 w-4 shrink-0 text-blue-600" />
+          ) : isHarvestMode ? (
+            <Sparkles className="h-4 w-4 shrink-0 text-indigo-600" />
           ) : isSentenceMode ? (
             <MessageSquareQuote className="h-4 w-4 shrink-0 text-sky-600" />
           ) : isPdfSearchMode ? (
@@ -581,7 +795,9 @@ function ResearchOmnibarBody({
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder={
-              isSentenceMode
+              isHarvestMode
+                ? "Harvest a topic across Wikipedia, OpenAlex, Semantic Scholar, Books & Web..."
+                : isSentenceMode
                 ? "Find real sentences using a word (e.g. anhedonia)..."
                 : isPdfSearchMode
                 ? "Search across every page of the PDFs on this canvas..."
@@ -633,13 +849,15 @@ function ResearchOmnibarBody({
               </button>
             )}
             <span className="hidden font-mono text-[10px] text-zinc-400 sm:inline">
-              {isSentenceMode
+              {isHarvestMode
+                ? "multi-select · 1-click PDF"
+                : isSentenceMode
                 ? "click select · ↵ stack"
                 : isPdfSearchMode
                 ? "↵ jump to page · click to pin"
                 : "↵ append · ⇧↵ keep open"}
             </span>
-            {(filter === "wikipedia" || filter === "all" || filter === "sentences") && (
+            {(filter === "wikipedia" || filter === "all" || filter === "sentences" || filter === "harvest") && (
               <button
                 type="button"
                 title="Configure Wikipedia languages & search settings"
@@ -737,6 +955,50 @@ function ResearchOmnibarBody({
         )}
 
         {/* Results or Quick-Leads */}
+        {isHarvestMode && !isDirectUrl ? (
+          <ResearchHarvestView
+            query={debouncedQuery || input.trim()}
+            secondaryQuery={secondaryQuery}
+            onSecondaryQueryChange={setSecondaryQuery}
+            showSecondaryInput={showSecondaryInput}
+            onToggleSecondaryInput={setShowSecondaryInput}
+            bundle={harvestQuery.data}
+            isLoading={harvestQuery.isFetching}
+            selectedIds={selectedHarvestIds}
+            onToggleSelect={(id) =>
+              setSelectedHarvestIds((prev) =>
+                prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+              )
+            }
+            onSelectIds={setSelectedHarvestIds}
+            onClearSelection={() => setSelectedHarvestIds([])}
+            onAppendSingle={(item) =>
+              appendMutation.mutate({
+                url: item.url,
+                clipped: getLiteratureArticle(item),
+                item,
+                keepOpen: true,
+              })
+            }
+            onImportPdf={handleImportRemotePdf}
+            importingPdfId={importingPdfId}
+            onOpenCitations={handleOpenCitationsForItem}
+            activeCitations={activeCitations}
+            citationsLoading={citationsLoading}
+            citationsError={citationsError}
+            onCloseCitations={() => {
+              setActiveCitations(null);
+              setCitationsError(null);
+            }}
+            onBatchAddToCanvas={handleBatchAddHarvest}
+            isBatchAdding={isBatchAdding}
+            onPickLead={(lead) => {
+              setInput(lead);
+              setDebouncedQuery(lead);
+            }}
+            subgoalLeads={session.subgoals}
+          />
+        ) : (
         <div className="max-h-[380px] overflow-y-auto p-1.5">
           {isDirectUrl ? (
             <button
@@ -1141,48 +1403,128 @@ function ResearchOmnibarBody({
             <div className="space-y-0.5">
               {results.map((item, idx) => {
                 const isActive = idx === activeIdx;
+                const showExtras =
+                  Boolean(item.pdf_url) ||
+                  isPaperKind(item.source_kind) ||
+                  item.source_kind === "books";
                 return (
-                  <button
+                  <div
                     key={item.id}
-                    type="button"
                     onMouseEnter={() => setActiveIdx(idx)}
-                    onClick={() =>
-                      appendMutation.mutate({ url: item.url, clipped: getLiteratureArticle(item), keepOpen: false })
-                    }
                     className={cn(
-                      "flex w-full items-start justify-between gap-3 rounded-lg px-3 py-2 text-left transition-colors",
+                      "flex w-full items-start justify-between gap-2 rounded-lg px-2 py-1.5 transition-colors",
                       isActive ? "bg-zinc-100" : "hover:bg-zinc-50"
                     )}
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="rounded bg-zinc-200/70 px-1.5 py-0.5 font-mono text-[9px] uppercase text-zinc-600">
-                          {item.source_kind}
-                        </span>
-                        {item.source_kind === "wikipedia" && (
-                          <span className="rounded bg-sky-100/80 px-1 py-0.5 font-mono text-[9px] font-semibold uppercase text-sky-800">
-                            {extractWikiLangFromUrl(item.url)}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        appendMutation.mutate({
+                          url: item.url,
+                          clipped: getLiteratureArticle(item),
+                          item,
+                          keepOpen: false,
+                        })
+                      }
+                      className="flex min-w-0 flex-1 items-start justify-between gap-3 px-1 py-0.5 text-left"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="rounded bg-zinc-200/70 px-1.5 py-0.5 font-mono text-[9px] uppercase text-zinc-600">
+                            {item.source_kind}
                           </span>
+                          {item.source_kind === "wikipedia" && (
+                            <span className="rounded bg-sky-100/80 px-1 py-0.5 font-mono text-[9px] font-semibold uppercase text-sky-800">
+                              {extractWikiLangFromUrl(item.url)}
+                            </span>
+                          )}
+                          <span className="truncate text-xs font-semibold text-zinc-900">
+                            {item.title}
+                          </span>
+                          {item.published && item.source_kind !== "wikipedia" && (
+                            <span className="font-mono text-[9.5px] text-zinc-400">
+                              {item.published.slice(0, 4)}
+                            </span>
+                          )}
+                          {item.citation_count != null && item.source_kind !== "books" && (
+                            <span className="rounded bg-amber-50 px-1 py-0.5 font-mono text-[9px] font-medium text-amber-800">
+                              {item.citation_count.toLocaleString()} cites
+                            </span>
+                          )}
+                        </div>
+                        {item.authors && (
+                          <p className="mt-0.5 truncate text-[10px] text-zinc-500">
+                            {[item.authors, item.venue].filter(Boolean).join(" · ")}
+                          </p>
                         )}
-                        <span className="truncate text-xs font-semibold text-zinc-900">
-                          {item.title}
-                        </span>
+                        <p className="mt-0.5 line-clamp-2 text-[11px] text-zinc-500">
+                          {item.tldr ? `TL;DR: ${item.tldr}` : item.snippet}
+                        </p>
                       </div>
-                      <p className="mt-0.5 line-clamp-2 text-[11px] text-zinc-500">
-                        {item.snippet}
-                      </p>
-                    </div>
 
-                    <span className="mt-0.5 inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[10px] font-medium text-zinc-700">
-                      <Plus className="h-3 w-3" />
-                      Canvas
-                    </span>
-                  </button>
+                      {!showExtras && (
+                        <span className="mt-0.5 inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[10px] font-medium text-zinc-700">
+                          <Plus className="h-3 w-3" />
+                          Canvas
+                        </span>
+                      )}
+                    </button>
+
+                    {showExtras && (
+                      <div className="mt-0.5 flex shrink-0 items-center gap-1">
+                        {item.pdf_url && (
+                          <button
+                            type="button"
+                            disabled={Boolean(importingPdfId)}
+                            onClick={() => handleImportRemotePdf(item)}
+                            title="Import open-access PDF into a PDF node"
+                            className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+                          >
+                            {importingPdfId === item.id ? (
+                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                            ) : (
+                              <FileDown className="h-2.5 w-2.5" />
+                            )}
+                            PDF
+                          </button>
+                        )}
+                        {isPaperKind(item.source_kind) && (
+                          <button
+                            type="button"
+                            title="Explore citation graph"
+                            onClick={() => {
+                              setFilter("harvest");
+                              void handleOpenCitationsForItem(item);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 hover:border-zinc-400 hover:text-zinc-950"
+                          >
+                            <GitBranch className="h-2.5 w-2.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            appendMutation.mutate({
+                              url: item.url,
+                              clipped: getLiteratureArticle(item),
+                              item,
+                              keepOpen: false,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[10px] font-medium text-zinc-700 hover:border-zinc-400 hover:text-zinc-950"
+                        >
+                          <Plus className="h-3 w-3" />
+                          Canvas
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 );
               })}
             </div>
           )}
         </div>
+        )}
 
         {/* Sticky Multi-Select Footer Bar for In Sentence Mode */}
         {isSentenceMode && sentenceResults.length > 0 && (

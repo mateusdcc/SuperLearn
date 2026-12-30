@@ -1,8 +1,16 @@
+import { readSourceSelection } from "@/plugins/passages/sourceSelection";
+import { availableSplitRules, getSplitInput, SPLIT_HEIGHT, SPLIT_RULES, SPLIT_WIDTH } from "@/plugins/functions/splitRules";
+import type { SplitNodeData } from "@/plugins/functions/SplitSpatialNode";
+import { BookmarkTray } from "./BookmarkTray";
+import { BOOKMARK_WIDTH, BOOKMARK_HEIGHT, listBookmarks, resolveBookmarkTarget, resolveSymlinkTarget } from "@/lib/bookmarks";
+import { GRAPH_CHART_TYPES, GRAPH_DISPLAY_TOGGLES, graphDisplayEnabled, GRAPH_HEIGHT, GRAPH_WIDTH } from "@/plugins/charts/chartActions";
+import type { GraphNodeData } from "@/plugins/charts/GraphSpatialNode";
+import { CHAT_SKILLS } from "@/lib/chatSkills";
 import { ChatSpatialNode, type ChatNodeData } from "./ChatSpatialNode";
 import { getChatResults } from "@/lib/chatContext";
 import { generateChatResponse } from "@/services/chatGeneration";
 import { canScrollHorizontally, getHorizontalWheelDelta } from "@/lib/stackScroll";
-import { type ResearchCanvasAction } from "@/lib/commandActions";
+import { dispatchResearchCanvasAction, runCommandAction, type ResearchCanvasAction } from "@/lib/commandActions";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { StackNoteNode, StackRingContext, type StackMember, type StackNoteData } from "./StackNoteNode";
 import { AggregatedSubgoals, countAggregatedSubgoals } from "./AggregatedSubgoals";
@@ -43,6 +51,7 @@ import {
   Archive,
   ArrowLeft,
   Check,
+  ChartColumn,
   ChevronRight,
   FileUp,
   FolderPlus,
@@ -116,6 +125,7 @@ import {
   ContextMenuTarget,
 } from "./CanvasContextMenu";
 import { ResearchOmnibar } from "./ResearchOmnibar";
+import { PaperCitationsDialog } from "./PaperCitationsDialog";
 import { AiOrganizeDialog } from "./AiOrganizeDialog";
 import { AiCanvasCommandModal } from "./AiCanvasCommandModal";
 import { computeShortestHandles } from "@/lib/shortestHandles";
@@ -173,6 +183,8 @@ bootstrapSuperLearnKernel();
 const nodeTypes = kernel.nodes.getFlowNodeTypes();
 const STACK_WHEEL_IDLE_MS = 280;
 
+const EMPTY_FUNCTIONS: NonNullable<import("@/types/investigation").CaseSessionState["functions"]> = [];
+
 function SpatialCanvasInner({ active }: { active: boolean }) {
   const rf = useReactFlow();
   const canvasRootRef = useRef<HTMLDivElement>(null);
@@ -184,6 +196,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   const groups = useInvestigationStore((s) => s.getActiveSession().groups);
   const sources = useInvestigationStore((s) => s.getActiveSession().sources);
   const notes = useInvestigationStore((s) => s.getActiveSession().notes);
+  const graphs = useInvestigationStore((s) => s.getActiveSession().graphs);
   const goals = useInvestigationStore(
     (s) => s.getActiveSession().goals ?? EMPTY_GOALS
   );
@@ -247,6 +260,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     (s) => s.pushNoteFromArchiveOutput
   );
   const session = useInvestigationStore((s) => s.getActiveSession());
+  const functions = session.functions || EMPTY_FUNCTIONS;
   const createStack = useInvestigationStore((s) => s.createStack);
   const setStackMember = useInvestigationStore((s) => s.setStackMember);
   const releaseStackMember = useInvestigationStore((s) => s.removeCardFromStack);
@@ -466,32 +480,25 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       const curSession = state.getActiveSession();
       const sym = (curSession.symlinks || []).find((x) => x.id === symlinkId);
       if (!sym) return;
-      const targetSession = state.sessions[sym.targetCaseId];
-      if (!targetSession) {
+      const liveTarget = resolveSymlinkTarget(sym, state.sessions);
+      const targetCaseId = liveTarget?.caseId ?? sym.targetCaseId;
+      const targetSession = state.sessions[targetCaseId];
+      if (!targetSession || !liveTarget) {
         toast.error("Original folder not found");
         return;
       }
-      const ownerArchiveId = getCardOwnerArchiveId(
-        sym.targetId,
-        targetSession.archives || []
-      );
+      const ownerArchiveId = liveTarget.kind === "group"
+        ? targetSession.groups.find((group) => group.id === sym.targetId)?.archiveId ?? null
+        : getCardOwnerArchiveId(sym.targetId, targetSession.archives || []);
       const scopeChanged =
-        state.activeCaseId !== sym.targetCaseId ||
+        state.activeCaseId !== targetCaseId ||
         state.activeArchiveId !== ownerArchiveId;
 
-      if (scopeChanged) {
-        navigateWorkspace({
-          caseId: sym.targetCaseId,
-          archiveId: ownerArchiveId,
-          mode: "canvas",
-        });
-      }
-      setSelectedCanvasIds([sym.targetId]);
-      // Wait for React Flow to mount target node if scope changed
-      const delay = scopeChanged ? 90 : 0;
-      window.setTimeout(() => {
-        focusNodeInViewport(sym.targetId);
-      }, delay);
+      const focusOriginal = () => {
+        setSelectedCanvasIds([sym.targetId]);
+        window.setTimeout(() => focusNodeInViewport(sym.targetId), scopeChanged ? 90 : 0);
+      };
+      navigateWorkspace({ caseId: targetCaseId, archiveId: ownerArchiveId, mode: "canvas" }, focusOriginal);
       toast.info("Jumped to original node");
     },
     [focusNodeInViewport, setSelectedCanvasIds]
@@ -503,18 +510,21 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       const curSession = state.getActiveSession();
       const sym = (curSession.symlinks || []).find((x) => x.id === symlinkId);
       if (!sym) return;
-      const targetSession = state.sessions[sym.targetCaseId];
+      if (sym.bookmark) return handleJumpToSymlinkTarget(symlinkId);
+      const liveTarget = resolveSymlinkTarget(sym, state.sessions);
+      if (!liveTarget) return;
+      const targetSession = state.sessions[liveTarget.caseId];
       if (!targetSession) return;
       const ownerArchiveId = getCardOwnerArchiveId(
         sym.targetId,
         targetSession.archives || []
       );
       if (
-        state.activeCaseId !== sym.targetCaseId ||
+        state.activeCaseId !== liveTarget.caseId ||
         state.activeArchiveId !== ownerArchiveId
       ) {
         navigateWorkspace({
-          caseId: sym.targetCaseId,
+          caseId: liveTarget.caseId,
           archiveId: ownerArchiveId,
           mode: "canvas",
         });
@@ -553,8 +563,8 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   );
 
   const handleExtractPdfQuote = useCallback(
-    (pdfId: string, page: number, text: string) => {
-      const created = extractPdfQuoteToNote(pdfId, page, text);
+    (pdfId: string, page: number, text: string, anchor?: Parameters<typeof extractPdfQuoteToNote>[3]) => {
+      const created = extractPdfQuoteToNote(pdfId, page, text, anchor);
       if (created) {
         setRightPanelOpen(true);
         focusNodeInViewport(created.id);
@@ -616,6 +626,14 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
 
   const handleSpawnLink = useCallback(
     async (parentCardId: string, url: string, label: string) => {
+      const state = useInvestigationStore.getState();
+      const session = state.getActiveSession();
+      const stack = session.archives.find((item) => item.stack && item.memberIds.includes(parentCardId));
+      const existing = stack && session.sources.find((item) => stack.memberIds.includes(item.id) && item.url === url);
+      if (existing && stack) {
+        state.setStackMember(stack.id, existing.id);
+        return;
+      }
       setSpawningForCardId(parentCardId);
       const toastId = toast.loading(`Loading "${label}" onto canvas...`);
       try {
@@ -635,8 +653,8 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   );
 
   const handleExtractQuote = useCallback(
-    (sourceId: string, quoteText: string, seeLater?: boolean) => {
-      const created = extractQuoteToNote(sourceId, quoteText, seeLater);
+    (sourceId: string, quoteText: string, seeLater?: boolean, anchor?: { highlightId?: string; occurrence?: number; stackEntryId?: string }) => {
+      const created = extractQuoteToNote(sourceId, quoteText, seeLater, anchor);
       if (seeLater) toast.success("Saved for later in Subgoals");
       else {
         toast.success(`Extracted note "${created.title}"`);
@@ -727,8 +745,8 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   );
 
   const handleAddHighlight = useCallback(
-    (sourceId: string, text: string, color: HighlightColor = "yellow") => {
-      const created = addSourceHighlight(sourceId, text, color);
+    (sourceId: string, text: string, color: HighlightColor = "yellow", occurrence?: number, stackEntryId?: string) => {
+      const created = addSourceHighlight(sourceId, text, color, occurrence, stackEntryId);
       if (created) toast.success("Highlighted passage");
     },
     [addSourceHighlight]
@@ -980,16 +998,16 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   // Derive canonical nodes from Zustand store (filtered by active archive scope!)
   const stackItems = useMemo(() => {
     const titles = new Map<string, string>();
-    for (const item of [...sources, ...notes, ...goals, ...flashcards, ...images, ...pdfs, ...archives]) {
+    for (const item of [...sources, ...notes, ...goals, ...graphs, ...flashcards, ...images, ...pdfs, ...archives]) {
       titles.set(item.id, item.title);
     }
-    for (const link of symlinks) titles.set(link.id, link.alias || titles.get(link.targetId) || "Linked card");
+    for (const link of symlinks) titles.set(link.id, link.alias || resolveSymlinkTarget(link, sessions)?.title || "Linked card");
     return new Map(archives.filter((archive) => archive.stack).map((archive) => [
       archive.id,
       archive.memberIds.flatMap((id): StackMember[] => id !== archive.stack?.originalId && titles.has(id)
         ? [{ id, title: titles.get(id)!, hidden: Boolean(cardLayouts[id]?.hideStackOutput) }] : []),
     ]));
-  }, [sources, notes, goals, flashcards, images, pdfs, archives, symlinks, cardLayouts]);
+  }, [sources, notes, goals, graphs, flashcards, images, pdfs, archives, symlinks, cardLayouts, sessions]);
 
   const lastStackWheel = useRef({ id: "", time: 0 });
   const lastVerticalStackWheel = useRef({ id: "", time: 0 });
@@ -1144,6 +1162,8 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         sources,
         notes,
         goals,
+        graphs,
+        functions,
         flashcards,
         images,
         pdfs,
@@ -1157,7 +1177,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       if (cardLayouts?.[id]?.hidden) count++;
     }
     return count;
-  }, [sources, notes, goals, flashcards, images, pdfs, symlinks, archives, activeArchiveId, cardLayouts]);
+  }, [sources, notes, goals, graphs, functions, flashcards, images, pdfs, symlinks, archives, activeArchiveId, cardLayouts]);
 
   const storeNodes = useMemo<Node[]>(() => {
     const out: Node[] = [];
@@ -1170,6 +1190,8 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         sources,
         notes,
         goals,
+        graphs,
+        functions,
         flashcards,
         images,
         pdfs,
@@ -1380,6 +1402,20 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       });
     }
 
+    for (const graph of graphs) {
+      if (!visibleIds.has(graph.id)) continue;
+      const l = layouts[graph.id] || { x: 100, y: 100, width: GRAPH_WIDTH, height: GRAPH_HEIGHT, color: "white" as const };
+      out.push({
+        id: graph.id,
+        type: "graphCard",
+        parentId: l.groupId && groupIds.has(l.groupId) ? l.groupId : undefined,
+        position: { x: l.x, y: l.y },
+        selected: selectedIds.has(graph.id),
+        style: { width: l.width, height: l.height, zIndex: selectedIds.has(graph.id) ? 20 : 10 },
+        data: { graph, color: l.color, isConnectSource: connectFromCardId === graph.id } as GraphNodeData,
+      });
+    }
+
     // 5. 3D Layered Flashcard Stack Nodes
     for (const deck of flashcards || []) {
       if (!visibleIds.has(deck.id)) continue;
@@ -1496,6 +1532,19 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
           onToggleCollapse: handleToggleCollapse,
           onDelete: handleDeletePdf,
         } as PdfNodeData,
+      });
+    }
+
+    // Transformative function cards (persist until run or removed).
+    for (const fn of functions) {
+      if (!visibleIds.has(fn.id)) continue;
+      const layout = layouts[fn.id] || { x: 200, y: 180, width: SPLIT_WIDTH, height: SPLIT_HEIGHT, color: "white" as const };
+      out.push({
+        id: fn.id, type: "splitFunctionCard",
+        parentId: layout.groupId && groupIds.has(layout.groupId) ? layout.groupId : undefined,
+        position: { x: layout.x, y: layout.y }, selected: selectedIds.has(fn.id),
+        style: { width: layout.width, height: layout.height, zIndex: selectedIds.has(fn.id) ? 21 : 11 },
+        data: { model: fn, color: layout.color, isConnectSource: connectFromCardId === fn.id } as SplitNodeData,
       });
     }
 
@@ -1652,6 +1701,8 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     sources,
     notes,
     goals,
+    graphs,
+    functions,
     flashcards,
     images,
     pdfs,
@@ -1867,8 +1918,8 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         const best = {
           sourceHandle: outputId
             ? sourceOutputs.some(({ id, hidden }) => id === outputId && !hidden) ? `stack-${outputId}` : "right"
-            : source.type === "stackCard" ? "right" : handles.sourceHandle,
-          targetHandle: target.type === "stackCard" ? "left" : handles.targetHandle,
+            : source.type === "stackCard" || source.type === "splitFunctionCard" ? "right" : handles.sourceHandle,
+          targetHandle: target.type === "stackCard" || target.type === "splitFunctionCard" ? "left" : handles.targetHandle,
         };
 
         const color = EDGE_COLORS[e.kind] || "#71717a";
@@ -2016,13 +2067,21 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
   const onConnect = useCallback(
     (connection: Connection) => {
       if (!connection.source || !connection.target) return;
+      const functions = useInvestigationStore.getState().getActiveSession().functions || [];
+      const sourceFunction = functions.some((fn) => fn.id === connection.source);
+      const targetFunction = functions.some((fn) => fn.id === connection.target);
+      const reverse = (sourceFunction && connection.sourceHandle === "left") || (targetFunction && connection.targetHandle === "right");
+      if (sourceFunction && targetFunction && connection.sourceHandle === connection.targetHandle) {
+        toast.info("Connect a function's output to another function's input");
+        return;
+      }
       addEvidenceEdge(
-        connection.source,
-        connection.target,
+        reverse ? connection.target : connection.source,
+        reverse ? connection.source : connection.target,
         "SUPPORTS",
         undefined,
-        connection.sourceHandle || undefined,
-        connection.targetHandle || undefined,
+        (reverse ? connection.targetHandle : connection.sourceHandle) || undefined,
+        (reverse ? connection.sourceHandle : connection.targetHandle) || undefined,
         true
       );
       toast.success("Connected cards (sides locked)");
@@ -2120,6 +2179,10 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
           y: e.clientY,
           nodeId: node.id,
         });
+      } else if (node.type === "splitFunctionCard") {
+        setContextMenu({ kind: "function", x: e.clientX, y: e.clientY, nodeId: node.id });
+      } else if (node.type === "graphCard") {
+        setContextMenu({ kind: "graph", x: e.clientX, y: e.clientY, nodeId: node.id });
       } else if (node.type === "goalCard") {
         setContextMenu({
           kind: "goal",
@@ -2273,12 +2336,12 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       onToggleBrowserNotePanel: (sourceId) =>
         handleToggleSourceNotePanel(sourceId),
       onHighlightSelection: (sourceId) => {
-        const sel = window.getSelection()?.toString().trim() || "";
-        if (sel.length < 3) {
+        const selection = readSourceSelection();
+        if (selection.text.length < 3) {
           toast.info("Select a passage inside the article to highlight");
           return;
         }
-        handleAddHighlight(sourceId, sel, "yellow");
+        handleAddHighlight(sourceId, selection.text, "yellow", selection.occurrence, selection.stackEntryId);
         window.getSelection()?.removeAllRanges();
       },
       onSearchInSentencesFromCard: (sourceId) => {
@@ -2298,8 +2361,8 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
           .getActiveSession()
           .sources.find((s) => s.id === sourceId);
         if (!src) return;
-        const sel = window.getSelection()?.toString().trim() || "";
-        handleExtractQuote(sourceId, sel.length >= 4 ? sel : src.excerpt);
+        const selection = readSourceSelection();
+        handleExtractQuote(sourceId, selection.text.length >= 4 ? selection.text : src.excerpt, false, selection);
       },
       onToggleViewMode: (sourceId) => handleToggleViewMode(sourceId),
       onOpenExternalUrl: (sourceId) => {
@@ -2677,6 +2740,92 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       const id = nodeId ?? state.selectedCanvasIds[0] ?? state.selectedItem?.id;
       const current = state.getActiveSession();
 
+      if (action === "bookmarkToggleTray") {
+        const tray = state.appSettings.bookmarkTray;
+        state.updateAppSettings({ bookmarkTray: { ...tray, collapsed: !(tray?.collapsed ?? listBookmarks(state.sessions).length === 0) } });
+        return;
+      }
+      if (action === "bookmarkToggle" || action === "bookmarkRemove") {
+        const scope = prompt ? state.sessions[prompt] : current;
+        const target = id && scope ? resolveBookmarkTarget(scope, id, state.sessions) : undefined;
+        if (!target) return void toast.info("Select a node to bookmark first");
+        const saved = state.sessions[target.caseId]?.bookmarks?.includes(target.id) ?? false;
+        const next = action === "bookmarkToggle" && !saved;
+        if (state.setNodeBookmarked(target.caseId, target.id, next)) {
+          if (next) state.updateAppSettings({ bookmarkTray: { ...state.appSettings.bookmarkTray, collapsed: false } });
+          toast.success(next ? "Saved to bookmarks" : "Removed from bookmarks");
+        }
+        return;
+      }
+      if (action === "bookmarkPlace") {
+        const scope = prompt ? state.sessions[prompt] : current;
+        const selected = id && scope ? resolveBookmarkTarget(scope, id, state.sessions) : undefined;
+        const target = selected && state.sessions[selected.caseId]?.bookmarks?.includes(selected.id)
+          ? selected : !nodeId ? listBookmarks(state.sessions)[0] : undefined;
+        if (!target) return void toast.info("Bookmark a node first");
+        const pos = position ?? getViewportCenterPos(BOOKMARK_WIDTH, BOOKMARK_HEIGHT);
+        const created = state.createSymlinkNode(target.kind, target.id, { targetCaseId: target.caseId, bookmark: true, ...pos });
+        if (created) state.setSelectedCanvasIds([created.id]);
+        return;
+      }
+      if (action === "bookmarkJump" || action === "bookmarkDeleteReference") {
+        if (!id || !current.symlinks.some((link) => link.id === id && link.bookmark)) return void toast.info("Select a bookmark reference first");
+        if (action === "bookmarkJump") handleJumpToSymlinkTarget(id);
+        else handleDeleteSymlink(id);
+        return;
+      }
+
+      if (action === "openNodesMenu") {
+        const rect = canvasRootRef.current?.getBoundingClientRect();
+        const point = { x: rect ? rect.left + rect.width / 2 : window.innerWidth / 2, y: rect ? rect.top + rect.height / 2 : window.innerHeight / 2 };
+        setContextMenu({ kind: "pane", ...point, flowPos: rf.screenToFlowPosition(point), nodesOpen: true });
+        return;
+      }
+      if (action === "newSplitFunction" || action === "newSelectFunction") {
+        const fn = state.createSplitFunction(position ?? getViewportCenterPos(SPLIT_WIDTH, SPLIT_HEIGHT), action === "newSelectFunction" ? "select" : "split");
+        state.setRightPanelOpen(false);
+        focusNodeInViewport(fn.id);
+        return;
+      }
+      const splitRule = SPLIT_RULES.find((item) => item.action === action);
+      if (action === "runSplitFunction" || action === "runSelectFunction" || action === "selectMetaPart" || action === "deleteSelectFunction" || action === "deleteSplitFunction" || action === "detectSplitHeadings" || action === "cancelSplitScan" || splitRule) {
+        const fn = current.functions?.find((item) => item.id === id);
+        if (!fn) return void toast.info("Select a meta node first");
+        if (action === "deleteSplitFunction" || action === "deleteSelectFunction") state.deleteCanvasItems([fn.id]);
+        else if (action === "detectSplitHeadings") window.dispatchEvent(new CustomEvent("superlearn:detect-split-headings", { detail: fn.id }));
+        else if (action === "cancelSplitScan") window.dispatchEvent(new CustomEvent("superlearn:cancel-split-scan", { detail: fn.id }));
+        else if (action === "runSplitFunction" || action === "runSelectFunction") kernel.events.emit("meta:run", { nodeId: fn.id });
+        else if (action === "selectMetaPart") kernel.events.emit("meta:select-part", { nodeId: fn.id, key: prompt });
+        else if (splitRule) {
+          const input = getSplitInput(current, state.sessions, fn.id).input;
+          if (!availableSplitRules(input).includes(splitRule.id)) return void toast.info("This split rule is not available for the input");
+          state.updateSplitFunction(fn.id, { rule: splitRule.id });
+        }
+        return;
+      }
+
+      if (action === "newGraph") {
+        const graph = state.createGraphNode(position ?? getViewportCenterPos(GRAPH_WIDTH, GRAPH_HEIGHT));
+        state.setSelectedItem({ type: "graph", id: graph.id });
+        state.setRightPanelOpen(true);
+        focusNodeInViewport(graph.id);
+        return;
+      }
+      if (action.startsWith("graph")) {
+        const graph = current.graphs.find((item) => item.id === id);
+        if (!graph) return void toast.info("Select a Stats node first");
+        const chart = GRAPH_CHART_TYPES.find((choice) => choice.id === action);
+        const toggle = GRAPH_DISPLAY_TOGGLES.find((choice) => choice.id === action);
+        if (chart && chart.type !== graph.chartType) state.updateGraphNode(graph.id, { chartType: chart.type }, true);
+        else if (toggle) state.updateGraphNode(graph.id, { presentation: { ...graph.presentation, [toggle.field]: !graphDisplayEnabled(graph, toggle.field) } }, true);
+        else if (action === "graphAddRow") state.addGraphRow(graph.id);
+        else if (action === "graphRemoveRow") {
+          const row = prompt ? graph.rows.find((item) => item.id === prompt) : graph.rows[graph.rows.length - 1];
+          if (row) state.removeGraphRow(graph.id, row.id);
+        } else if (action === "graphToggleData") { state.setSelectedCanvasIds([graph.id]); state.setSelectedItem({ type: "graph", id: graph.id }); state.setRightPanelOpen(true); }
+        else if (action === "graphDelete") state.deleteCanvasItems([graph.id]);
+        return;
+      }
       if (action === "newChat") {
         const chat = state.createChatNode(position ?? getViewportCenterPos(430, 180));
         state.setRightPanelOpen(false);
@@ -2691,6 +2840,22 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       }
       if (!id) {
         toast.info("Select a canvas card first");
+        return;
+      }
+      if (action === "deleteStack") {
+        if (!current.archives.some((item) => item.id === id && item.stack)) {
+          return void toast.info("Select a stack first");
+        }
+        state.deleteCanvasItems([id]);
+        toast.info("Deleted stack and its contents");
+        return;
+      }
+      const skill = CHAT_SKILLS.find((item) => item.id === action);
+      if (skill) {
+        const activeMember = current.archives.find((item) => item.id === id)?.stack?.activeMemberId;
+        const chat = current.sources.find((item) => item.id === (activeMember ?? id) && item.chat);
+        if (!chat) return void toast.info("Select a Chat node first");
+        window.dispatchEvent(new CustomEvent("superlearn:chat-skill", { detail: { id: chat.id, command: skill.command } }));
         return;
       }
       const source = current.sources.find((item) => item.id === id);
@@ -2757,7 +2922,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
           break;
         case "saveQuoteForLater":
           if (!source) return void toast.info("Select a web source first");
-          handleExtractQuote(id, window.getSelection()?.toString().trim() || source.excerpt, true);
+          { const selection = readSourceSelection(); handleExtractQuote(id, selection.text || source.excerpt, true, selection); }
           break;
         case "splitWikipedia": {
           if (source?.sourceKind !== "wikipedia" || source.sectionView) return;
@@ -2853,7 +3018,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     window.addEventListener("superlearn:research-canvas-action", onAction);
     return () => window.removeEventListener("superlearn:research-canvas-action", onAction);
   }, [active, createStack, finishStackCreation, focusNodeInViewport, getViewportCenterPos, handleExtractQuote,
-    releaseStackMember, setRingManually, setStackMember, stackItems]);
+    releaseStackMember, setRingManually, setStackMember, stackItems, handleJumpToSymlinkTarget, handleDeleteSymlink, rf]);
 
   const spawnPdfAtCenter = useCallback(() => {
     const pos = getViewportCenterPos(460, 580);
@@ -2908,14 +3073,16 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     const onNewPdfEvent = () => spawnPdfAtCenter();
     const onNewGoalEvent = () => spawnGoalAtCenter();
     const onNewFlashcardEvent = () => spawnFlashcardAtCenter();
-    const onFocusNodeEvent = (e: Event) => {
-      const detail = (e as CustomEvent<{ nodeId?: string }>).detail;
-      const nodeId = detail?.nodeId;
-      if (!nodeId) return;
+    const focusCard = (nodeId: string) => {
       setSelectedCanvasIds([nodeId]);
       setTimeout(() => focusNodeInViewport(nodeId), 60);
       setTimeout(() => focusNodeInViewport(nodeId), 220);
     };
+    const onFocusNodeEvent = (e: Event) => {
+      const nodeId = (e as CustomEvent<{ nodeId?: string }>).detail?.nodeId;
+      if (nodeId) focusCard(nodeId);
+    };
+    const stopFocusCard = kernel.events.on("canvas:focus-card", ({ cardId }) => focusCard(cardId));
     const onPaste = (e: ClipboardEvent) => {
       if (isTypingTarget(e.target)) return;
       const files = extractImageFilesFromDataTransfer(e.clipboardData);
@@ -2941,6 +3108,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
       window.removeEventListener("superlearn:new-goal", onNewGoalEvent);
       window.removeEventListener("superlearn:new-flashcard", onNewFlashcardEvent);
       window.removeEventListener("superlearn:focus-node", onFocusNodeEvent);
+      stopFocusCard();
       window.removeEventListener("paste", onPaste);
     };
   }, [
@@ -3120,13 +3288,14 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
           );
         }
       } else if (lower === hk.extractQuote) {
-        const selText = window.getSelection()?.toString().trim() || "";
+        const selection = readSourceSelection();
+        const selText = selection.text;
         const selSource = sources.find((s) =>
           selectedCanvasIds.includes(s.id)
         );
         if (selText.length >= 4 && selSource) {
           e.preventDefault();
-          handleExtractQuote(selSource.id, selText.slice(0, 500));
+          handleExtractQuote(selSource.id, selText, false, selection);
           window.getSelection()?.removeAllRanges();
         } else if (selSource) {
           e.preventDefault();
@@ -3186,6 +3355,10 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
         } else if ((symlinks || []).some((sy) => sy.id === id)) {
           e.preventDefault();
           handleJumpToSymlinkTarget(id);
+        } else if (graphs.some(g => g.id === id)) {
+          e.preventDefault();
+          useInvestigationStore.getState().setSelectedItem({ type: "graph", id });
+          setRightPanelOpen(true);
         } else if (archives.some((a) => a.id === id)) {
           e.preventDefault();
           handleOpenArchiveEditor(id);
@@ -3217,6 +3390,14 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
           } else if (notes.some((n) => n.id === id)) {
             deleteFieldNote(id);
             toast.info("Deleted note");
+          } else if (archives.some((archive) => archive.id === id && archive.stack)) {
+            dispatchResearchCanvasAction("deleteStack", id);
+          } else if (functions.some((fn) => fn.id === id)) {
+            deleteCanvasItems([id]);
+            toast.info("Deleted meta node");
+          } else if (graphs.some((g) => g.id === id)) {
+            deleteCanvasItems([id]);
+            toast.info("Deleted Stats node");
           } else if ((goals || []).some((g) => g.id === id)) {
             deleteGoalNode(id);
             toast.info("Deleted goal node");
@@ -3271,6 +3452,8 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     notes,
     groups,
     goals,
+    graphs,
+    functions,
     flashcards,
     images,
     pdfs,
@@ -3313,6 +3496,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     handleOpenSourceInspector,
     handleOpenImageInspector,
     removeEvidenceEdge,
+    deleteCanvasItems,
     deleteGroup,
     removeSource,
     deleteFieldNote,
@@ -3395,6 +3579,7 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
     { id: "sentences", label: "In Sentence search", Icon: MessageSquareQuote,
       run: () => setOmnibarOpen(true, "", null, "sentences", null) },
     { id: "note", label: `New note (${hotkeys.newNote.toUpperCase()})`, Icon: Plus, run: spawnNoteAtCenter },
+    { id: "graph", label: "New Stats node", Icon: ChartColumn, run: () => runCommandAction("newGraph") },
     { id: "goal", label: `New goal (${hotkeys.newGoal.toUpperCase()})`, Icon: Target, run: spawnGoalAtCenter },
     { id: "deck", label: `New flashcard stack (${hotkeys.newFlashcard.toUpperCase()})`,
       Icon: Layers, run: spawnFlashcardAtCenter },
@@ -3694,11 +3879,21 @@ function SpatialCanvasInner({ active }: { active: boolean }) {
 
       {active && (
         <>
+          <BookmarkTray onPlace={(target, screenPosition) => {
+            const point = screenPosition ? rf.screenToFlowPosition(screenPosition) : undefined;
+            dispatchResearchCanvasAction("bookmarkPlace", target.id, point ? {
+              x: Math.round(point.x - BOOKMARK_WIDTH / 2),
+              y: Math.round(point.y - BOOKMARK_HEIGHT / 2),
+            } : undefined, target.caseId);
+          }} />
           {/* Spotlight Browser Omnibar */}
           <ResearchOmnibar
             onCardSpawned={focusNodeInViewport}
             getDefaultSpawnPos={() => getViewportCenterPos(430, 410)}
           />
+
+          {/* Paper Citations & References Graph Dialog */}
+          <PaperCitationsDialog onCardSpawned={focusNodeInViewport} />
 
           {/* AI Canvas Organizer Dialog */}
           <AiOrganizeDialog

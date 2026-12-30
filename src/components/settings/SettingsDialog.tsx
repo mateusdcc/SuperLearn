@@ -75,6 +75,7 @@ import {
 } from "./types";
 import { SectionHeader } from "./primitives";
 import { buildGeneralSettings } from "./sections/generalSettings";
+import { buildDiscordSettings } from "./sections/discordSettings";
 import { buildSearchSettings } from "./sections/searchSettings";
 import { buildEditorSettings } from "./sections/editorSettings";
 import { buildCanvasSettings } from "./sections/canvasSettings";
@@ -518,6 +519,7 @@ function SettingsDialogBody() {
     };
     return [
       ...buildGeneralSettings(ctx),
+      ...buildDiscordSettings(),
       ...buildSearchSettings(ctx),
       ...buildEditorSettings(ctx),
       ...buildCanvasSettings(ctx),
@@ -576,6 +578,7 @@ function SettingsDialogBody() {
     if (!searchMatches) return [];
     const order: SettingsSectionId[] = [
       "general",
+      "discord",
       "search",
       "editor",
       "canvas",
@@ -897,8 +900,8 @@ function SettingsDialogBody() {
                             )}
                           </div>
                           {p.models.length > 0 && (
-                            <div className="mt-1.5 flex flex-wrap gap-1">
-                              {p.models.slice(0, 4).map((m) => (
+                            <div className="mt-1.5 flex max-h-28 flex-wrap gap-1 overflow-y-auto">
+                              {p.models.map((m) => (
                                 <button
                                   key={m}
                                   type="button"

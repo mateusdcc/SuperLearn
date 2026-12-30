@@ -1,16 +1,19 @@
 import type {
   CliProviderInfo,
   LinkPreviewData,
+  SearchResultItem,
   VaultRegistryEntry,
 } from "@/types/investigation";
 import type {
   CliPromptRequest,
   EndpointPromptRequest,
+  EndpointModelRequest,
   PlatformPort,
   SentenceSearchOptions,
   VaultLoadResult,
   VaultRegistry,
   WebSearchOptions,
+  WebSourceFilter,
 } from "./ports";
 import {
   fetchLinkPreviewInBrowser,
@@ -18,6 +21,28 @@ import {
   searchSentencesInBrowser,
   searchWikipediaInBrowser,
 } from "./webSearchHelpers";
+import {
+  fetchOpenAlexArticleInBrowser,
+  fetchOpenLibraryArticleInBrowser,
+  fetchPaperCitationsInBrowser,
+  fetchRemotePdfInBrowser,
+  fetchViaJinaReaderInBrowser,
+  searchOpenAlexInBrowser,
+  searchOpenLibraryInBrowser,
+  searchSearXngInBrowser,
+  searchSemanticScholarInBrowser,
+} from "./academicSearchHelpers";
+
+async function listEndpointModels({ endpoint, apiKeyEnv }: EndpointModelRequest): Promise<string[]> {
+  if (apiKeyEnv.trim()) throw new Error("Environment-based credentials are available in the desktop app.");
+  const url = new URL(endpoint);
+  url.pathname = url.pathname.replace(/\/chat\/completions$/, "/models");
+  const response = await fetch(url, { signal: AbortSignal.timeout(8000), redirect: "error" });
+  if (!response.ok) throw new Error(`The model catalog returned HTTP ${response.status}.`);
+  const catalog: { data?: { id?: string }[] } = await response.json();
+  if (!Array.isArray(catalog.data)) throw new Error("The endpoint did not return an OpenAI-compatible model catalog.");
+  return [...new Set(catalog.data.flatMap(({ id }) => typeof id === "string" && id ? [id] : []))];
+}
 
 const BROWSER_VAULT_REG_KEY = "superlearn-browser-vaults-v1";
 const BROWSER_VAULT_DATA_PREFIX = "superlearn-vault-data::";
@@ -132,6 +157,7 @@ export function createWebPlatformAdapter(): PlatformPort {
   return {
     cli: {
       detectProviders: async () => BROWSER_CLI_FALLBACK,
+      listEndpointModels,
       runPrompt: async (request: CliPromptRequest) => ({
         ok: false,
         provider_id: request.provider_id,
@@ -156,17 +182,7 @@ export function createWebPlatformAdapter(): PlatformPort {
         }
         let model = request.model;
         if (!model) {
-          const list = await fetch(
-            request.endpoint.replace(/\/chat\/completions$/, "/models"),
-            { signal: AbortSignal.timeout(6000) }
-          );
-          if (!list.ok) {
-            throw new Error(
-              "Set an AI model in Settings → AI CLI or use an endpoint with model discovery."
-            );
-          }
-          const catalog: { data?: { id?: string }[] } = await list.json();
-          const models = (catalog.data ?? []).flatMap(({ id }) => (id ? [id] : []));
+          const models = await listEndpointModels(request);
           model =
             models.find((id) => /^(gemma|llama|qwen|mistral)/i.test(id)) ??
             models[0] ??
@@ -177,17 +193,29 @@ export function createWebPlatformAdapter(): PlatformPort {
             );
           }
         }
+        const officialOpenAi = new URL(request.endpoint).hostname === "api.openai.com";
+        const reasoningModel = /^(gpt-[56]|o[134])/.test(model);
         const response = await fetch(request.endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             model,
             stream: true,
-            temperature: request.temperature,
-            max_tokens: request.maxOutputTokens,
+            ...(officialOpenAi && reasoningModel ? {} : { temperature: request.temperature }),
+            [officialOpenAi ? "max_completion_tokens" : "max_tokens"]: request.maxOutputTokens,
+            ...(request.reasoningEffort ? { reasoning_effort: request.reasoningEffort } : {}),
             messages: [
               { role: "system", content: request.system },
-              { role: "user", content: request.user },
+              {
+                role: "user",
+                content: request.images?.length ? [
+                  { type: "text", text: request.user },
+                  ...request.images.flatMap((image) => [
+                    { type: "text", text: image.label },
+                    { type: "image_url", image_url: { url: image.dataUrl } },
+                  ]),
+                ] : request.user,
+              },
             ],
           }),
           signal: AbortSignal.timeout(300_000),
@@ -240,16 +268,99 @@ export function createWebPlatformAdapter(): PlatformPort {
     },
 
     search: {
-      searchWebSources: (
+      searchWebSources: async (
         query: string,
-        sourceFilter: "all" | "wikipedia" | "arxiv" | "web" = "all",
+        sourceFilter: WebSourceFilter = "all",
         options?: WebSearchOptions
-      ) => searchWikipediaInBrowser(query, sourceFilter, options),
+      ) => {
+        const limit = Math.max(4, Math.min(32, options?.maxResults ?? 8));
+        const ep = options?.enabledProviders;
+        const allowWiki = ep?.wikipedia !== false;
+        const allowOpenAlex = ep?.openalex !== false;
+        const allowS2 = ep?.semanticScholar !== false;
+        const allowBooks = ep?.books !== false;
+        const allowWeb = ep?.web !== false;
+        const searxngUrl = ep?.searxngUrl?.trim() || "";
+
+        if (sourceFilter === "wikipedia") {
+          return allowWiki ? searchWikipediaInBrowser(query, "wikipedia", options) : [];
+        }
+        if (sourceFilter === "openalex") {
+          return allowOpenAlex ? searchOpenAlexInBrowser(query, limit) : [];
+        }
+        if (sourceFilter === "semantic_scholar") {
+          return allowS2 ? searchSemanticScholarInBrowser(query, limit) : [];
+        }
+        if (sourceFilter === "books") {
+          return allowBooks ? searchOpenLibraryInBrowser(query, limit) : [];
+        }
+        if (sourceFilter === "web") {
+          if (!allowWeb) return [];
+          if (searxngUrl) return searchSearXngInBrowser(searxngUrl, query, limit);
+          return searchWikipediaInBrowser(query, "web", options);
+        }
+
+        const tasks: Array<Promise<SearchResultItem[]>> = [];
+        if (sourceFilter === "papers") {
+          if (allowOpenAlex) tasks.push(searchOpenAlexInBrowser(query, Math.max(4, limit)));
+          if (allowS2) tasks.push(searchSemanticScholarInBrowser(query, Math.max(4, limit)));
+        } else if (sourceFilter === "harvest" || sourceFilter === "all") {
+          const perBucket = sourceFilter === "harvest" ? Math.min(10, Math.max(5, limit)) : Math.max(4, Math.ceil(limit / 3));
+          if (allowWiki) tasks.push(searchWikipediaInBrowser(query, "wikipedia", { ...options, maxResults: perBucket }));
+          if (allowOpenAlex) tasks.push(searchOpenAlexInBrowser(query, perBucket));
+          if (allowS2) tasks.push(searchSemanticScholarInBrowser(query, perBucket));
+          if (allowBooks) tasks.push(searchOpenLibraryInBrowser(query, perBucket));
+          if (allowWeb && searxngUrl) tasks.push(searchSearXngInBrowser(searxngUrl, query, perBucket));
+        } else {
+          return searchWikipediaInBrowser(query, sourceFilter, options);
+        }
+
+        const buckets = await Promise.all(tasks);
+        const merged: SearchResultItem[] = [];
+        const seenUrls = new Set<string>();
+        const maxLen = Math.max(0, ...buckets.map((b) => b.length));
+        const cap = sourceFilter === "harvest" ? 60 : limit;
+        for (let i = 0; i < maxLen && merged.length < cap; i++) {
+          for (const bucket of buckets) {
+            const item = bucket[i];
+            if (item && !seenUrls.has(item.url) && merged.length < cap) {
+              seenUrls.add(item.url);
+              merged.push(item);
+            }
+          }
+        }
+        return merged;
+      },
 
       searchSentencesInContext: (query: string, options?: SentenceSearchOptions) =>
         searchSentencesInBrowser(query, options),
 
-      fetchUrlArticle: (url: string) => fetchWikipediaArticleInBrowser(url),
+      fetchUrlArticle: async (url: string, options?: { useJinaReader?: boolean }) => {
+        if (url.includes("wikipedia.org/wiki/")) {
+          return fetchWikipediaArticleInBrowser(url);
+        }
+        if (/openalex\.org\/W\d+/i.test(url)) {
+          const oa = await fetchOpenAlexArticleInBrowser(url);
+          if (oa) return oa;
+          throw new Error("Could not fetch OpenAlex work record");
+        }
+        if (url.includes("openlibrary.org/works/") || url.includes("openlibrary.org/books/")) {
+          const book = await fetchOpenLibraryArticleInBrowser(url);
+          if (book) return book;
+          throw new Error("Could not fetch Open Library book record");
+        }
+        if (options?.useJinaReader !== false) {
+          const jina = await fetchViaJinaReaderInBrowser(url);
+          if (jina) return jina;
+        }
+        return fetchWikipediaArticleInBrowser(url);
+      },
+
+      fetchRemotePdf: (url: string, fallbackFileName?: string) =>
+        fetchRemotePdfInBrowser(url, fallbackFileName),
+
+      fetchPaperCitations: (identifier: string, limit = 10) =>
+        fetchPaperCitationsInBrowser(identifier, limit),
 
       getCachedLinkPreview: (url: string) =>
         linkPreviewCache.get(url.trim()) || null,
@@ -386,6 +497,7 @@ export function createWebPlatformAdapter(): PlatformPort {
 
     system: {
       isDesktop: false,
+      setDiscordPresence: async () => {},
       pickDirectoryDialog: async () => null,
       revealInFinder: async () => {},
       listenMenuActions: async () => () => {},

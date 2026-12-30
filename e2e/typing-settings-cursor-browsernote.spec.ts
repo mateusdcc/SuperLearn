@@ -240,13 +240,13 @@ test.describe("Zero-Lag Typing, Cursor Modes, English Sketch, Browser Side-Notes
     await dialog.getByRole("combobox").first().click();
     await page.getByRole("option", { name: /Select \/ Marquee/i }).click();
 
-    // Switch to Hotkeys and rebind "New personal field note" from N -> Q
+    // Switch to Hotkeys and rebind "New Note Card" from N to Q
     await dialog.getByRole("button", { name: "Hotkeys" }).click();
     const rebindNoteBtn = dialog.getByRole("button", {
-      name: "Rebind New personal field note",
+      name: "Rebind New Note Card",
     });
     await rebindNoteBtn.click();
-    await expect(rebindNoteBtn).toHaveText("Press key...");
+    await expect(rebindNoteBtn).toHaveText("Press keys…");
     await page.keyboard.press("q");
     await expect(rebindNoteBtn).toHaveText("Q");
 

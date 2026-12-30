@@ -1,7 +1,11 @@
+import type { AiPromptImage, ReasoningEffort } from "@/types/ai";
+import type { MathRenderer } from "@/types/noteMath";
+import type { DiscordPresenceRequest } from "@/types/discord";
 import type {
   CliProviderInfo,
   ClippedArticle,
   LinkPreviewData,
+  PaperCitationsResponse,
   SearchResultItem,
   SentenceMatchItem,
   VaultRegistryEntry,
@@ -13,6 +17,7 @@ export interface VaultRegistry {
 }
 
 export interface ImportedNote {
+  mathRenderer?: MathRenderer | null;
   id: string;
   title: string;
   body: string;
@@ -36,8 +41,10 @@ export interface VaultLoadResult {
 export interface CliPromptRequest {
   provider_id: string;
   prompt: string;
+  images?: AiPromptImage[];
   system_prompt?: string;
   model?: string;
+  reasoning_effort?: ReasoningEffort;
   custom_command?: string;
   timeout_secs?: number;
 }
@@ -51,13 +58,29 @@ export interface CliPromptResponse {
   error: string | null;
 }
 
+export type WebSourceFilter =
+  | "all"
+  | "harvest"
+  | "wikipedia"
+  | "papers"
+  | "openalex"
+  | "semantic_scholar"
+  | "books"
+  | "arxiv"
+  | "web";
+
 export interface WebSearchOptions {
   wikipediaLanguages?: string[];
   maxResults?: number;
   enabledProviders?: {
     wikipedia?: boolean;
+    openalex?: boolean;
+    semanticScholar?: boolean;
+    books?: boolean;
     arxiv?: boolean;
     web?: boolean;
+    searxngUrl?: string;
+    useJinaReader?: boolean;
   };
 }
 
@@ -71,18 +94,24 @@ export interface SentenceSearchOptions {
   };
 }
 
-export interface EndpointPromptRequest {
+export interface EndpointModelRequest {
   endpoint: string;
+  apiKeyEnv: string;
+}
+
+export interface EndpointPromptRequest extends EndpointModelRequest {
+  reasoningEffort?: ReasoningEffort;
   model: string;
   system: string;
   user: string;
-  apiKeyEnv: string;
+  images?: AiPromptImage[];
   temperature: number;
   maxOutputTokens: number;
 }
 
 export interface CliPort {
   detectProviders(): Promise<CliProviderInfo[]>;
+  listEndpointModels(request: EndpointModelRequest): Promise<string[]>;
   runPrompt(request: CliPromptRequest): Promise<CliPromptResponse>;
   streamPrompt(
     request: CliPromptRequest,
@@ -97,14 +126,16 @@ export interface CliPort {
 export interface SearchPort {
   searchWebSources(
     query: string,
-    sourceFilter?: "all" | "wikipedia" | "arxiv" | "web",
+    sourceFilter?: WebSourceFilter,
     options?: WebSearchOptions
   ): Promise<SearchResultItem[]>;
   searchSentencesInContext(
     query: string,
     options?: SentenceSearchOptions
   ): Promise<SentenceMatchItem[]>;
-  fetchUrlArticle(url: string): Promise<ClippedArticle>;
+  fetchUrlArticle(url: string, options?: { useJinaReader?: boolean }): Promise<ClippedArticle>;
+  fetchRemotePdf(url: string, fallbackFileName?: string): Promise<File>;
+  fetchPaperCitations(identifier: string, limit?: number): Promise<PaperCitationsResponse>;
   getCachedLinkPreview(url: string): LinkPreviewData | null;
   fetchLinkPreview(url: string, fallbackTitle?: string): Promise<LinkPreviewData>;
 }
@@ -138,6 +169,7 @@ export interface AssetPort {
 
 export interface SystemPort {
   readonly isDesktop: boolean;
+  setDiscordPresence(request: DiscordPresenceRequest | null): Promise<void>;
   pickDirectoryDialog(prompt?: string): Promise<string | null>;
   revealInFinder(path: string): Promise<void>;
   listenMenuActions(handler: (actionId: string) => void): Promise<() => void>;

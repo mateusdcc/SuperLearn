@@ -6,10 +6,35 @@ export interface SearchResultItem {
   title: string;
   url: string;
   snippet: string;
-  source_kind: "wikipedia" | "arxiv" | "web" | string;
+  source_kind:
+    | "wikipedia"
+    | "arxiv"
+    | "openalex"
+    | "semantic_scholar"
+    | "books"
+    | "literature"
+    | "web"
+    | string;
   domain: string;
   authors: string | null;
   published: string | null;
+  pdf_url?: string | null;
+  citation_count?: number | null;
+  doi?: string | null;
+  venue?: string | null;
+  open_access?: boolean;
+  tldr?: string | null;
+  openalex_id?: string | null;
+}
+
+export interface PaperCitationsResponse {
+  paper_title: string;
+  paper_url: string;
+  doi: string | null;
+  openalex_id: string | null;
+  citation_count: number | null;
+  references: SearchResultItem[];
+  citations: SearchResultItem[];
 }
 
 export interface SentenceMatchItem {

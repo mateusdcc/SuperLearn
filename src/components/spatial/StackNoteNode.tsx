@@ -68,13 +68,13 @@ export function StackNoteNode({ id, selected, data }: NodeProps<Node<StackNoteDa
         {members.length === 0 && <span className="text-xs text-zinc-500">Drop a canvas card into this stack</span>}
       </div>
       {outputs.length > 0 && (
-        <div className="nowheel relative z-10 grid h-10 shrink-0 border-t border-zinc-200 bg-white/90 px-1"
-          style={{ gridTemplateColumns: `repeat(${outputs.length}, minmax(0, 1fr))` }}>
+        <div className={cn("nowheel relative z-10 grid h-10 shrink-0 border-t border-zinc-200 bg-white/90 px-1", outputs.length > 8 && "overflow-x-auto overflow-y-hidden")}
+          style={{ gridTemplateColumns: `repeat(${outputs.length}, minmax(${outputs.length > 8 ? "72px" : "0"}, 1fr))` }}>
           {outputs.map((item) => (
             <div key={item.id} className="relative flex min-w-0 items-center justify-center">
               <button type="button" title={item.title} onClick={() => onSelect(id, item.id)}
                 className="nodrag w-full truncate px-1 pb-1 text-[9px] text-zinc-700 hover:text-zinc-950">{item.title}</button>
-              <Handle type="source" id={`stack-${item.id}`} position={Position.Bottom} style={{ left: "50%", bottom: -3 }}
+              <Handle type="source" id={`stack-${item.id}`} position={Position.Bottom} style={{ left: "50%", bottom: outputs.length > 8 ? 2 : -3 }}
                 aria-label={`Output ${item.title}`} />
             </div>
           ))}

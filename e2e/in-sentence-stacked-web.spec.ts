@@ -240,7 +240,9 @@ test.describe("In Sentence Search & 3D Stacked Web Note — E2E", () => {
       .click({ button: "right", position: { x: 1180, y: 18 } });
     const menu = page.getByRole("menu", { name: "Canvas context menu" });
     await expect(menu).toBeVisible();
-    await menu
+    await menu.getByRole("menuitem", { name: "Nodes", exact: true }).click();
+    await page.getByRole("menu", { name: "Nodes submenu" }).getByRole("menuitem", { name: "Sources", exact: true }).click();
+    await page.getByRole("menu", { name: "Sources submenu" })
       .getByRole("menuitem", { name: /Search in sentences \(stacked web\)/i })
       .click();
     await expect(dialog).toBeVisible();

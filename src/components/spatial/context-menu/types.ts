@@ -6,9 +6,11 @@ import type {
 } from "@/types/investigation";
 
 export type ContextMenuTarget =
-  | { kind: "pane"; x: number; y: number; flowPos: { x: number; y: number } }
+  | { kind: "pane"; x: number; y: number; flowPos: { x: number; y: number }; nodesOpen?: boolean }
   | { kind: "browser"; x: number; y: number; nodeId: string }
   | { kind: "note"; x: number; y: number; nodeId: string }
+  | { kind: "function"; x: number; y: number; nodeId: string }
+  | { kind: "graph"; x: number; y: number; nodeId: string }
   | { kind: "goal"; x: number; y: number; nodeId: string }
   | { kind: "flashcard"; x: number; y: number; nodeId: string }
   | { kind: "image"; x: number; y: number; nodeId: string }

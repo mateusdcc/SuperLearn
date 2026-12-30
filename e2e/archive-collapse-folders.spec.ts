@@ -76,7 +76,7 @@ test.describe("Collapsible Archival Summary Notes, @Mentions, Zoom & Nested Outp
     await page.keyboard.press("Enter");
     await page.keyboard.type("Core diagnosis relies on @Bip", { delay: 12 });
 
-    const mentionMenu = editorPanel.getByTestId("archive-mention-menu");
+    const mentionMenu = page.getByTestId("archive-mention-menu");
     await expect(mentionMenu).toBeVisible();
     await expect(mentionMenu).toContainText("Bipolar disorder");
     await page.keyboard.press("Enter");

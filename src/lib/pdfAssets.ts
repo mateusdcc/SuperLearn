@@ -1,3 +1,4 @@
+import type { PassageReference } from "@/types/passages";
 import { getPdfBounds } from "@/lib/sourceViews";
 import type { PdfNodeModel, PdfPageRange } from "@/types/investigation";
 import * as pdfjsLib from "pdfjs-dist";
@@ -512,6 +513,15 @@ export interface PdfSearchMatch {
   page: number;
   excerpt: string;
   isHighlight?: boolean;
+  highlightId?: string;
+  matchOffset?: number;
+  matchLength?: number;
+}
+
+export function pdfMatchReference(match: PdfSearchMatch): PassageReference {
+  return { kind: "pdf", cardId: match.pdfId, type: match.highlightId ? "highlight" : "page",
+    anchorId: match.highlightId || `page-${match.page}-${match.matchOffset ?? 0}`, page: match.page,
+    quote: match.excerpt, offset: match.matchOffset, length: match.matchLength };
 }
 
 function extractContextSnippet(text: string, matchStart: number, queryLen: number): string {
@@ -570,6 +580,7 @@ export async function searchAcrossCanvasPdfs(
             page: hl.page,
             excerpt: hl.text,
             isHighlight: true,
+            highlightId: hl.id,
           });
         }
       }
@@ -604,6 +615,8 @@ export async function searchAcrossCanvasPdfs(
             fileName: pdf.fileName,
             page: pageNum,
             excerpt,
+            matchOffset: pos,
+            matchLength: qLower.length,
           });
           pageMatchCount++;
         }

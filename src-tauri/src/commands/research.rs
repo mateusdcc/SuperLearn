@@ -1,8 +1,9 @@
 use crate::domain::models::{
-    ClippedArticle, EnabledWebProviders, LinkPreviewData, SearchResultItem, SentenceMatchItem,
-    SentenceSourceConfig,
+    ClippedArticle, EnabledWebProviders, LinkPreviewData, PaperCitationsResponse, SearchResultItem,
+    SentenceMatchItem, SentenceSourceConfig,
 };
 use crate::kernel::KernelState;
+use tauri::ipc::Response;
 use tauri::State;
 
 #[tauri::command]
@@ -44,8 +45,33 @@ pub async fn search_sentences_in_context(
 pub async fn fetch_url_article(
     kernel: State<'_, KernelState>,
     url: String,
+    use_jina_reader: Option<bool>,
 ) -> Result<ClippedArticle, String> {
-    kernel.research.fetch_url_article(url).await
+    kernel
+        .research
+        .fetch_url_article(url, use_jina_reader)
+        .await
+}
+
+#[tauri::command]
+pub async fn fetch_remote_pdf(
+    kernel: State<'_, KernelState>,
+    url: String,
+) -> Result<Response, String> {
+    let bytes = kernel.research.fetch_remote_pdf(url).await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn fetch_paper_citations(
+    kernel: State<'_, KernelState>,
+    identifier: String,
+    limit: Option<usize>,
+) -> Result<PaperCitationsResponse, String> {
+    kernel
+        .research
+        .fetch_paper_citations(identifier, limit)
+        .await
 }
 
 #[tauri::command]

@@ -1,4 +1,8 @@
-import React, { useMemo, useRef } from "react";
+import { useLivePassageHtml } from "@/plugins/passages/useLivePassageHtml";
+import { parsePassageLink } from "@/plugins/passages/passageModel";
+import { openPassage } from "@/plugins/passages/passageNavigation";
+import { previewNoteMath } from "./math/previewNoteMath";
+import React, { useLayoutEffect, useMemo, useRef } from "react";
 import { Handle, Node, NodeProps, NodeResizer, Position } from "@xyflow/react";
 import {
   AlertTriangle,
@@ -46,6 +50,16 @@ export const NoteSpatialNode = React.memo(function NoteSpatialNode({
   const { note } = data;
   const palette = CARD_PALETTES[data.color] || CARD_PALETTES.sage;
   const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const math = useInvestigationStore((s) => s.appSettings.noteMath);
+  const previewHtml = useLivePassageHtml(note.html, !data.collapsed);
+  useLayoutEffect(() => {
+    const content = contentRef.current;
+    if (!content || data.collapsed) return;
+    content.innerHTML = resolveHtmlVaultAssets(normalizeMarkdownChecklists(previewHtml));
+    if (previewHtml.includes("$")) previewNoteMath(content, math, note.mathRenderer);
+  }, [previewHtml, note.mathRenderer, math, data.collapsed]);
+
   const cases = useInvestigationStore((s) => s.cases);
   const sessions = useInvestigationStore((s) => s.sessions);
   const activeCaseId = useInvestigationStore((s) => s.activeCaseId);
@@ -80,7 +94,7 @@ export const NoteSpatialNode = React.memo(function NoteSpatialNode({
     <div
       onDoubleClick={() => data.onOpenEditor(note.id)}
       className={cn(
-        "group flex h-full w-full flex-col overflow-hidden rounded-xl border shadow-xs transition-shadow",
+        "group flex h-full w-full flex-col rounded-xl border shadow-xs transition-shadow",
         palette.card,
         selected && "ring-2 ring-zinc-900/20 shadow-md",
         data.isConnectSource && "ring-2 ring-blue-500"
@@ -235,7 +249,7 @@ export const NoteSpatialNode = React.memo(function NoteSpatialNode({
 
       <div
         className={cn(
-          "note-checklist-preview nowheel flex-1 cursor-grab overflow-y-auto px-3.5 pb-3 pt-1 text-[12px] leading-relaxed text-zinc-700 active:cursor-grabbing [&_blockquote]:border-l-2 [&_blockquote]:border-zinc-300 [&_blockquote]:pl-2.5 [&_code]:rounded [&_code]:bg-black/5 [&_code]:px-1 [&_img]:my-1.5 [&_img]:max-w-full [&_img]:rounded-lg [&_img]:border [&_img]:border-black/10 [&_mark]:rounded-xs [&_mark]:bg-[#fef08a] [&_mark]:px-0.5 [&_mark]:text-zinc-900 [&_p]:my-1 [&_ul]:list-disc [&_ul]:pl-4",
+          "note-checklist-preview nowheel min-h-0 flex-1 cursor-grab overflow-y-auto rounded-b-xl px-3.5 pb-3 pt-1 text-[12px] leading-relaxed text-zinc-700 active:cursor-grabbing [&_blockquote]:border-l-2 [&_blockquote]:border-zinc-300 [&_blockquote]:pl-2.5 [&_code]:rounded [&_code]:bg-black/5 [&_code]:px-1 [&_img]:my-1.5 [&_img]:max-w-full [&_img]:rounded-lg [&_img]:border [&_img]:border-black/10 [&_mark]:rounded-xs [&_mark]:bg-[#fef08a] [&_mark]:px-0.5 [&_mark]:text-zinc-900 [&_p]:my-1 [&_ul]:list-disc [&_ul]:pl-4",
           data.collapsed && "hidden"
         )}
         onMouseDown={(e) => {
@@ -244,6 +258,9 @@ export const NoteSpatialNode = React.memo(function NoteSpatialNode({
         onClick={(e) => {
           const p = pointerDownRef.current;
           if (p && Math.hypot(e.clientX - p.x, e.clientY - p.y) > 5) return;
+          const passageElement = (e.target as HTMLElement | null)?.closest("[data-passage-link]");
+          const passage = parsePassageLink(passageElement?.getAttribute("data-passage-link") || "");
+          if (passage) { e.stopPropagation(); openPassage(passage); return; }
           const mention = (e.target as HTMLElement | null)?.closest(
             "[data-vault-mention], [data-archive-mention]"
           ) as HTMLElement | null;
@@ -262,7 +279,7 @@ export const NoteSpatialNode = React.memo(function NoteSpatialNode({
           }
           data.onOpenEditor(note.id);
         }}
-        dangerouslySetInnerHTML={{ __html: resolveHtmlVaultAssets(normalizeMarkdownChecklists(note.html)) }}
+        ref={contentRef}
       />
     </div>
   );

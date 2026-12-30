@@ -1,11 +1,16 @@
 import type { AiOrganizeMode } from "./ai";
 import type { CardColor } from "./graph";
+import type { SavedHighlightView } from "./passages";
+import type { NoteMathSettings } from "./noteMath";
 
 export type WorkspaceMode = "canvas" | "flashcards";
 export type OmnibarSearchTab =
+  | "harvest"
   | "wikipedia"
   | "sentences"
   | "pdfs"
+  | "papers"
+  | "books"
   | "arxiv"
   | "literature"
   | "web"
@@ -51,6 +56,8 @@ export interface ChatSettings {
 }
 
 export interface AppSettings {
+  highlightViews?: SavedHighlightView[];
+  bookmarkTray?: { x?: number; y?: number; collapsed?: boolean };
   uiScale: number;
   showBottomHints: boolean;
   canvasHints: string[];
@@ -59,6 +66,7 @@ export interface AppSettings {
   openBrowserNoteByDefault: boolean;
   reduceMotion: boolean;
 
+  noteMath: NoteMathSettings;
   editorFontFamily: EditorFontFamily;
   editorFontSize: number;
   editorLineHeight: number;
@@ -84,10 +92,15 @@ export interface AppSettings {
   defaultSearchTab: OmnibarSearchTab;
   searchEnabledProviders: {
     wikipedia: boolean;
+    openalex?: boolean;
+    semanticScholar?: boolean;
+    books?: boolean;
     arxiv: boolean;
     literature: boolean;
     web: boolean;
   };
+  searxngUrl?: string;
+  useJinaReaderFallback?: boolean;
   searchMaxResults: number;
   searchDebounceMs: number;
   sentenceSearchSources: {
